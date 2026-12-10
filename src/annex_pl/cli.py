@@ -14,13 +14,16 @@ Layout produced::
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tarfile
 import tomllib
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 PIPELINES_DIR = "pipelines"
@@ -29,15 +32,29 @@ GITATTRIBUTES_LINES = (
     "# annex-pl: everything under a data/ folder is stored in git-annex",
     "**/data/** annex.largefiles=anything",
     "**/data/.gitkeep annex.largefiles=nothing",
+    "# annex-pl: pack bookkeeping stays in plain git so it can be grepped",
+    "**/data/**/packed-index.json annex.largefiles=nothing",
+)
+GITIGNORE_LINES = (
+    "# annex-pl: data/ folders are git-annex managed, so they must not be ignored",
+    "!**/data/",
 )
 CONFIG_NAME = "config.toml"
+INDEX_NAME = "packed-index.json"
+# keys from before the min/max split; None means the setting no longer exists
+_LEGACY_PACK_KEYS = {
+    "max_size": None,
+    "group_by_size": None,
+    "target_size": "max_pack_size",
+    "target_files": "max_pack_files",
+    "min_files": "min_pack_files",
+}
 PACK_DEFAULTS = {
-    "max_size": "1MiB",  # a file at or below this size counts as "small"
-    "target_size": "32MiB",  # target uncompressed bytes per archive
-    "target_files": 1000,  # max files per archive
-    "min_files": 100,  # auto mode: only pack folders with at least this many small files
+    "min_pack_files": 100,  # pack a directory holding at least this many direct entries (A/B)
+    "min_pack_size": -1,  # ... or at least this many bytes (-1 disables size threshold)
+    "max_pack_files": 1000,  # no archive holds more files than this
+    "max_pack_size": "256MiB",  # ... and none is larger than this uncompressed
     "format": "tar.gz",  # tar | tar.gz | tar.xz | zip
-    "group_by_size": True,  # bucket files by size before packing
     "delete_originals": False,  # remove packed files after the archive is verified
 }
 FORMATS = ("tar", "tar.gz", "tar.xz", "zip")
@@ -45,13 +62,12 @@ CONFIG_TEMPLATE = """# annex-pl configuration
 # [pack] defaults for `annex-pl pack`
 
 [pack]
-max_size = "1MiB"        # files at or below this size are packed
-target_size = "32MiB"    # target uncompressed size per archive
-target_files = 1000      # max files per archive
-min_files = 100          # auto mode: skip folders with fewer small files
-format = "tar.gz"        # tar | tar.gz | tar.xz | zip
-group_by_size = true     # bucket files by size before packing
-delete_originals = false # remove originals once the archive is verified
+min_pack_files = 100      # pack a dir with at least this many direct entries (A/B)
+min_pack_size = -1        # ... or at least this much data (-1 disables, count only)
+max_pack_files = 1000     # stop an archive at this file count ... (either is enough)
+max_pack_size = "256MiB"  # ... or at this uncompressed size
+format = "tar.gz"         # tar | tar.gz | tar.xz | zip
+delete_originals = false  # remove originals once the archive is verified
 """
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgGtT]?)(?:i?[bB])?\s*$")
 _SIZE_MULT = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
@@ -136,11 +152,8 @@ def cmd_init(path: Path, annex: bool = True) -> str:
         _run(["git", "init", "-b", "main"], path)
     if annex and not (path / ".git" / "annex").exists():
         _run(["git", "annex", "init", "annex-pl"], path)
-    ga = path / ".gitattributes"
-    existing = ga.read_text().splitlines() if ga.exists() else []
-    missing = [l for l in GITATTRIBUTES_LINES if l not in existing]
-    if missing:
-        ga.write_text("\n".join(existing + missing) + "\n")
+    _append_lines(path / ".gitattributes", GITATTRIBUTES_LINES)
+    _append_lines(path / ".gitignore", GITIGNORE_LINES)
     (path / PIPELINES_DIR).mkdir(exist_ok=True)
     keep = path / PIPELINES_DIR / ".gitkeep"
     keep.touch()
@@ -148,6 +161,14 @@ def cmd_init(path: Path, annex: bool = True) -> str:
     if not cfg.exists():
         cfg.write_text(CONFIG_TEMPLATE)
     return f"initialized annex-pl repository at {path}"
+
+
+def _append_lines(target: Path, lines: tuple[str, ...]) -> None:
+    """Append the lines a repo still lacks; keep existing content untouched."""
+    existing = target.read_text().splitlines() if target.exists() else []
+    missing = [line for line in lines if line not in existing]
+    if missing:
+        target.write_text("\n".join(existing + missing) + "\n")
 
 
 def cmd_pipeline_add(root: Path, name: str) -> str:
@@ -216,20 +237,28 @@ def _count_files(top: Path, limit: int) -> int:
     return n
 
 
-def cmd_check(root: Path, max_files: int) -> tuple[bool, str]:
-    """Safety check before `git annex add`: no data/ folder may hold too many files."""
-    lines, bad = [], False
+def cmd_check(root: Path, max_files: int, max_total: int | None = None) -> tuple[bool, str]:
+    """Safety check before `git annex add`: no data/ folder, and not the whole
+    tree, may hold too many files - past that point the repository itself breaks."""
+    lines, bad, total = [], False, 0
     data_dirs = sorted(
         d for d in (root / PIPELINES_DIR).rglob("data") if d.is_dir()
     )
     for d in data_dirs:
         n = _count_files(d, max_files)
+        total += n
         rel = d.relative_to(root)
         if n > max_files:
             bad = True
             lines.append(f"FAIL {rel}: more than {max_files} files")
         else:
             lines.append(f"ok   {rel}: {n} files")
+    if max_total is not None:
+        if total > max_total:
+            bad = True
+            lines.append(f"FAIL total: {total} files in data/ (limit {max_total})")
+        else:
+            lines.append(f"ok   total: {total} files in data/ (limit {max_total})")
     if bad:
         lines.append(
             "too many files in data/ will cripple the git repository; pack them "
@@ -247,6 +276,14 @@ def parse_size(text) -> int:
     return int(float(m.group(1)) * _SIZE_MULT[m.group(2).lower()])
 
 
+def _parse_min_pack_size(val) -> int:
+    if isinstance(val, bool):
+        raise AnnexPlError(f"invalid size {val!r}: use -1 or e.g. 512K, 1MiB")
+    if (isinstance(val, int) and val < 0) or str(val).strip() == "-1":
+        return -1
+    return parse_size(val)
+
+
 def human_size(n: int) -> str:
     for unit, mult in (("G", 1024**3), ("M", 1024**2), ("K", 1024)):
         if n >= mult:
@@ -262,7 +299,12 @@ def load_pack_config(root: Path) -> dict:
             data = tomllib.loads(path.read_text())
         except tomllib.TOMLDecodeError as e:
             raise AnnexPlError(f"invalid {CONFIG_NAME}: {e}")
-        section = data.get("pack", {})
+        section = {}
+        for key, value in data.get("pack", {}).items():
+            key = _LEGACY_PACK_KEYS.get(key, key)
+            if key is None:  # dropped setting, silently ignored
+                continue
+            section[key] = value
         unknown = set(section) - set(PACK_DEFAULTS)
         if unknown:
             raise AnnexPlError(
@@ -271,8 +313,10 @@ def load_pack_config(root: Path) -> dict:
         cfg.update(section)
     if cfg["format"] not in FORMATS:
         raise AnnexPlError(f"unsupported format {cfg['format']!r}: choose from {', '.join(FORMATS)}")
-    if int(cfg["target_files"]) < 1:
-        raise AnnexPlError("[pack] target_files must be >= 1")
+    for key in ("min_pack_files", "max_pack_files"):
+        if int(cfg[key]) < 1:
+            raise AnnexPlError(f"[pack] {key} must be >= 1")
+    _parse_min_pack_size(cfg["min_pack_size"])
     return cfg
 
 
@@ -286,42 +330,55 @@ def _is_packed(name: str) -> bool:
     )
 
 
-def _scan_dir(dirpath: Path, max_size: int) -> tuple[list[tuple[int, str]], int, int]:
-    """Return (small files as (size, name), skipped symlinks, big files)."""
-    small, links, big = [], 0, 0
-    for e in os.scandir(dirpath):
+def _dir_files(d: Path) -> tuple[list[tuple[int, str, Path]], int, int]:
+    """Return (size, name, path) for every regular file directly in d.
+
+    Symlinks are followed and contribute their target's content: after
+    `git annex add` the data itself is a pointer and the object behind it is what
+    gets packed. Broken links are counted and skipped. `.gitkeep` and previously
+    written archives are ignored.
+    """
+    files: list[tuple[int, str, Path]] = []
+    links = broken = 0
+    try:
+        entries = list(os.scandir(d))
+    except OSError:
+        return [], 0, 1
+    for e in entries:
+        if e.name in (".gitkeep", INDEX_NAME) or _is_packed(e.name):
+            continue
+        try:
+            st = e.stat()  # follows symlinks
+        except OSError:
+            broken += 1
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        files.append((st.st_size, e.name, Path(e.path)))
         if e.is_symlink():
             links += 1
-            continue
-        if not e.is_file() or e.name == ".gitkeep" or _is_packed(e.name):
-            continue
-        size = e.stat().st_size
-        if size <= max_size:
-            small.append((size, e.name))
-        else:
-            big += 1
-    small.sort(key=lambda t: (t[0], t[1]))
-    return small, links, big
+    files.sort(key=lambda t: (t[0], t[1]))
+    return files, links, broken
 
 
-def _bucket(size: int) -> int:
-    return 0 if size <= 1 else size.bit_length() - 1
+def _walk_dirs(root: Path, recursive: bool):
+    """Yield root and (when recursive) every real subdirectory beneath it."""
+    if not recursive:
+        yield root
+        return
+    for dirpath, dirnames, _files in os.walk(root):
+        dirnames.sort()
+        yield Path(dirpath)
 
 
-def _bucket_label(size: int) -> str:
-    if size < 1024:
-        return "lt1k"
-    lo = 1 << _bucket(size)
-    return f"{human_size(lo)}-{human_size(lo * 2)}".lower()
-
-
-def _chunks(files: list[tuple[int, str]], target_size: int, target_files: int):
+def _chunks(files, max_pack_size: int, max_pack_files: int):
+    """Split by size then count: an archive stops at whichever limit comes first."""
     chunk, chunk_size = [], 0
-    for size, name in files:
-        if chunk and (chunk_size + size > target_size or len(chunk) >= target_files):
+    for size, name, path in files:
+        if chunk and (chunk_size + size > max_pack_size or len(chunk) >= max_pack_files):
             yield chunk
             chunk, chunk_size = [], 0
-        chunk.append((size, name))
+        chunk.append((size, name, path))
         chunk_size += size
     if chunk:
         yield chunk
@@ -337,16 +394,148 @@ def _verify(archive: Path, fmt: str, names: list[str]) -> bool:
     return sorted(got) == sorted(names)
 
 
-def _write_archive(archive: Path, src: Path, names: list[str], fmt: str) -> None:
+def _write_archive(archive: Path, items: list[tuple[str, Path]], fmt: str) -> None:
+    """Write (archive member name, source path) pairs.
+
+    Sources are resolved so that annex pointer symlinks contribute their content
+    instead of being stored as symlinks.
+    """
     if fmt == "zip":
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-            for n in names:
-                z.write(src / n, n)
+            for name, p in items:
+                z.write(p.resolve(), name)
     else:
         mode = {"tar": "w", "tar.gz": "w:gz", "tar.xz": "w:xz"}[fmt]
         with tarfile.open(archive, mode) as t:
-            for n in names:
-                t.add(src / n, arcname=n)
+            for name, p in items:
+                t.add(p.resolve(), arcname=name)
+
+
+def _archive_fmt(name: str) -> str | None:
+    for suffix, fmt in (
+        (".tar.gz", "tar.gz"),
+        (".tar.xz", "tar.xz"),
+        (".tar", "tar"),
+        (".zip", "zip"),
+    ):
+        if name.endswith(suffix):
+            return fmt
+    return None
+
+
+def _archive_members(path: Path) -> dict[str, int]:
+    fmt = _archive_fmt(path.name)
+    if fmt is None:
+        return {}
+    if fmt == "zip":
+        with zipfile.ZipFile(path) as z:
+            return {i.filename: i.file_size for i in z.infolist() if not i.is_dir()}
+    mode = {"tar": "r:", "tar.gz": "r:gz", "tar.xz": "r:xz"}[fmt]
+    with tarfile.open(path, mode) as t:
+        return {m.name: m.size for m in t.getmembers() if m.isfile()}
+
+
+def _archive_entry(path: Path) -> dict:
+    members = _archive_members(path)
+    return {"files": len(members), "bytes": sum(members.values()), "members": members}
+
+
+def _load_index(d: Path) -> dict:
+    """Per-directory index: which archives live here, and what each one holds."""
+    index = {"version": 1, "archives": {}}
+    path = d / INDEX_NAME
+    if not path.exists():
+        return index
+    try:
+        loaded = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return index
+    if isinstance(loaded, dict) and isinstance(loaded.get("archives"), dict):
+        index["archives"] = loaded["archives"]
+    return index
+
+
+def _write_index(d: Path, index: dict) -> tuple[int, int]:
+    """Write `packed-index.json` next to the archives; return (files, archives)."""
+    index["version"] = 1
+    index["generated"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    (d / INDEX_NAME).write_text(
+        json.dumps(index, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+    )
+    return (
+        sum(len(v.get("members", {})) for v in index["archives"].values()),
+        len(index["archives"]),
+    )
+
+
+def _dirs_deepest_first(root: Path, recursive: bool):
+    """Yield root and its subdirectories, deepest first (children before parents)."""
+    if not recursive:
+        yield root
+        return
+    dirs = [Path(dp) for dp, _dn, _fn in os.walk(root)]
+    dirs.sort(key=lambda p: (-len(p.parts), str(p)))
+    yield from dirs
+
+
+def _scan_subtree(d: Path) -> tuple[list[tuple[int, str, Path]], int, int]:
+    """Every data file under d as (size, path-relative-to-d, absolute path).
+
+    Archives, indexes and `.gitkeep` are skipped; symlinks (annex pointers) are
+    followed and count their target's size, broken ones are counted separately.
+    """
+    files: list[tuple[int, str, Path]] = []
+    links = broken = 0
+    for dirpath, dirnames, filenames in os.walk(d):
+        dirnames.sort()
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            if name in (".gitkeep", INDEX_NAME) or _is_packed(name):
+                continue
+            p = base / name
+            link = p.is_symlink()
+            try:
+                size = p.stat().st_size
+            except OSError:
+                broken += 1
+                continue
+            if link:
+                links += 1
+            files.append((size, p.relative_to(d).as_posix(), p))
+    return files, links, broken
+
+
+def _indexed_files(pack_root: Path) -> dict[Path, int]:
+    """Files already recorded by a `packed-index.json` whose archive still exists."""
+    known: dict[Path, int] = {}
+    for dirpath, dirnames, filenames in os.walk(pack_root):
+        dirnames.sort()
+        if INDEX_NAME not in filenames:
+            continue
+        d = Path(dirpath)
+        index = _load_index(d)
+        for arc, entry in index["archives"].items():
+            if not (d / arc).is_file():
+                continue
+            for member, size in entry.get("members", {}).items():
+                known[d / member] = size
+    return known
+
+
+def _prune_empty_dirs(d: Path) -> int:
+    """Remove now-empty directories below d; return how many went away."""
+    removed = 0
+    for dirpath, _dirnames, _filenames in os.walk(d, topdown=False):
+        p = Path(dirpath)
+        if p == d:
+            continue
+        try:
+            if not any(p.iterdir()):
+                p.rmdir()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def cmd_pack(
@@ -357,10 +546,23 @@ def cmd_pack(
     delete: bool | None = None,
     recursive: bool = True,
 ) -> tuple[bool, str]:
-    """Pack many small files in a directory into a few size-bounded archives."""
-    max_size = parse_size(cfg["max_size"])
-    target_size = parse_size(cfg["target_size"])
-    target_files = int(cfg["target_files"])
+    """Pack a directory's files into archives sitting in that directory.
+
+    Directories are visited deepest first. Each directory `d` is judged by its
+    direct unpacked entries (`d/entry` — direct files plus direct subdirectories
+    still holding unpacked files, NOT recursive file count): `d` is packed when
+    it has at least `min_pack_files` direct entries OR (when `min_pack_size >= 0`)
+    at least `min_pack_size` total bytes below it. A deep directory that
+    qualifies keeps its archives; leftovers bubble up until an ancestor
+    qualifies. Archives stop before exceeding `max_pack_size` bytes or
+    `max_pack_files` members. Members keep their path relative to the archive's
+    directory, so extracting the archive in place restores the tree. Each packed
+    directory gets its own `packed-index.json` mapping archive -> members.
+    """
+    min_pack_files = int(cfg["min_pack_files"])
+    min_pack_size = _parse_min_pack_size(cfg["min_pack_size"])
+    max_pack_files = int(cfg["max_pack_files"])
+    max_pack_size = parse_size(cfg["max_pack_size"])
     fmt = cfg["format"]
     suffix = _archive_suffix(fmt)
     if delete is None:
@@ -368,90 +570,161 @@ def cmd_pack(
     do_delete = delete
 
     if targets:
-        dirs = []
+        roots = []
         for t in targets:
             p = Path(t)
             p = (p if p.is_absolute() else Path.cwd() / p).resolve()
             if not p.is_dir():
                 raise AnnexPlError(f"not a directory: {t}")
-            dirs.append(p)
-        auto = False
+            roots.append(p)
     else:
-        dirs, auto = [], True
+        roots = []
         for d in sorted((root / PIPELINES_DIR).rglob("data")):
-            if not d.is_dir():
-                continue
-            dirs.append(d)
-            if recursive:
-                dirs.extend(sorted(x for x in d.rglob("*") if x.is_dir()))
+            if d.is_dir() and not any(d.is_relative_to(r) for r in roots):
+                roots.append(d)
 
-    min_files = int(cfg["min_files"])
-    lines, touched, failed = [], 0, False
-    for d in dirs:
-        small, links, big = _scan_dir(d, max_size)
-        if not small:
-            continue
-        if auto and len(small) < min_files:
-            continue
-        rel = d.relative_to(root) if d.is_relative_to(root) else d
-        # group by size bucket, then chunk into size/count-bounded archives
-        if cfg["group_by_size"]:
-            groups: dict[str, list[tuple[int, str]]] = {}
-            for size, name in small:
-                groups.setdefault(_bucket_label(size), []).append((size, name))
-        else:
-            groups = {"": small}
-
-        planned = []
-        for label, files in sorted(groups.items()):
-            for i, chunk in enumerate(_chunks(files, target_size, target_files), 1):
-                stem = f"packed-{label}-{i:03d}" if label else f"packed-{i:03d}"
-                archive = d / (stem + suffix)
-                n = 2
-                while archive.exists():
-                    archive = d / (f"{stem}-{n}" + suffix)
-                    n += 1
-                planned.append((archive, [name for _, name in chunk]))
-        if not planned:
-            continue
-        total = sum(len(names) for _, names in planned)
-        detail = ", ".join(f"{a.name}({len(n)} files)" for a, n in planned)
-        if dry_run:
-            lines.append(f"would pack {rel}: {total} files -> {len(planned)} archive(s): {detail}")
-            continue
-        for archive, names in planned:
-            try:
-                _write_archive(archive, d, names, fmt)
-                verified = _verify(archive, fmt, names)
-            except OSError as e:
-                archive.unlink(missing_ok=True)
-                raise AnnexPlError(f"failed writing {archive}: {e}")
-            if not verified:
-                archive.unlink(missing_ok=True)
-                failed = True
-                lines.append(f"FAIL {rel}: verification failed for {archive.name}")
+    detail: list[str] = []
+    touched = archives = skipped_dirs = failed = 0
+    links = broken = 0
+    indexed_dirs = indexed_files = indexed_archives = 0
+    deleted = 0
+    claimed: set[Path] = set()
+    for pack_root in roots:
+        archived = _indexed_files(pack_root)
+        for d in _dirs_deepest_first(pack_root, recursive):
+            found, d_links, d_broken = _scan_subtree(d)
+            links += d_links
+            broken += d_broken
+            found = [f for f in found if f[2] not in claimed]
+            present = sorted(
+                p.name for p in d.iterdir() if p.is_file() and _is_packed(p.name)
+            )
+            if not found and not present and not (d / INDEX_NAME).exists():
                 continue
+            rel = d.relative_to(root) if d.is_relative_to(root) else d
+
+            index = _load_index(d)
+            dirty = False
+            for name in present:
+                if name not in index["archives"]:
+                    index["archives"][name] = _archive_entry(d / name)
+                    dirty = True
+            for name in [n for n in index["archives"] if n not in present]:
+                del index["archives"][name]
+                dirty = True
+
+            done: list[tuple[int, str, Path]] = []
+            fresh: list[tuple[int, str, Path]] = []
+            for item in found:
+                size, _rel, path = item
+                (done if archived.get(path) == size else fresh).append(item)
+            claimed.update(path for _size, _rel, path in done)
+
+            total = sum(size for size, _rel, _path in fresh)
+            direct_entries = len({mrel.split("/", 1)[0] for _size, mrel, _path in fresh})
+            qualifies = bool(fresh) and (
+                direct_entries >= min_pack_files
+                or (min_pack_size >= 0 and total >= min_pack_size)
+            )
+            if found and not qualifies:
+                skipped_dirs += 1
+
+            planned: list[tuple[Path, list[tuple[int, str, Path]]]] = []
+            if qualifies:
+                for i, chunk in enumerate(_chunks(fresh, max_pack_size, max_pack_files), 1):
+                    archive = d / (f"packed-{i:03d}" + suffix)
+                    n = 2
+                    while archive.exists():
+                        archive = d / (f"packed-{i:03d}-{n}" + suffix)
+                        n += 1
+                    planned.append((archive, chunk))
+            if dry_run:
+                if qualifies:
+                    detail.append(
+                        f"would pack {rel}: {len(fresh)} files -> {len(planned)} archive(s)"
+                    )
+                    touched += 1
+                    archives += len(planned)
+                    # pretend the files are gone so ancestors are not counted twice
+                    claimed.update(path for _size, _rel, path in fresh)
+                continue
+
+            ok_dir = True
+            for archive, chunk in planned:
+                items = [(mrel, path) for _size, mrel, path in chunk]
+                try:
+                    _write_archive(archive, items, fmt)
+                    if not _verify(archive, fmt, [name for name, _p in items]):
+                        archive.unlink(missing_ok=True)
+                        failed += 1
+                        ok_dir = False
+                        detail.append(f"FAIL {rel}: verification failed for {archive.name}")
+                        continue
+                except OSError as e:
+                    archive.unlink(missing_ok=True)
+                    raise AnnexPlError(f"failed writing {archive}: {e}")
+                index["archives"][archive.name] = {
+                    "files": len(chunk),
+                    "bytes": sum(size for size, _rel, _path in chunk),
+                    "members": {mrel: size for size, mrel, _path in chunk},
+                }
+                dirty = True
+                claimed.update(path for _size, _rel, path in chunk)
+                if do_delete:
+                    for _size, _rel, path in chunk:
+                        path.unlink(missing_ok=True)
+                    deleted += len(chunk)
+
             if do_delete:
-                for n in names:
-                    (d / n).unlink(missing_ok=True)
-        touched += 1
-        lines.append(
-            f"packed {rel}: {total} files -> {len(planned)} archive(s) {detail}"
-            + ("" if do_delete else " (originals kept)")
-        )
-        skipped = []
-        if links:
-            skipped.append(f"{links} symlink(s)")
-        if big:
-            skipped.append(f"{big} file(s) larger than {cfg['max_size']}")
-        if skipped:
-            lines.append(f"  skipped in {rel}: {', '.join(skipped)}")
+                for _size, _rel, path in done:
+                    path.unlink(missing_ok=True)
+                    deleted += 1
+                if done or planned:
+                    _prune_empty_dirs(d)
 
-    if not touched and not dry_run and not failed:
-        lines.append("nothing to pack")
-    if not do_delete and touched and not dry_run:
-        lines.append("originals kept; rerun with --delete to remove them once verified")
-    return (not failed), "\n".join(lines)
+            if dirty:
+                n_files, n_archives = _write_index(d, index)
+                indexed_dirs += 1
+                indexed_files += n_files
+                indexed_archives += n_archives
+            if qualifies and ok_dir:
+                touched += 1
+                archives += len(planned)
+                detail.append(f"packed {rel}: {len(fresh)} files -> {len(planned)} archive(s)")
+
+    lines = []
+    if skipped_dirs:
+        lines.append(
+            f"{skipped_dirs} dir(s) below the thresholds on their own "
+            "(merged into an ancestor when one qualified)"
+        )
+    if deleted:
+        lines.append(f"{deleted} file(s) already in a verified archive were deleted")
+    if links:
+        lines.append(f"{links} symlink(s) followed: annex pointer content is what gets packed")
+    if broken:
+        lines.append(f"{broken} broken symlink(s) skipped")
+    if touched and not dry_run:
+        lines.insert(0, f"packed {touched} dir(s) -> {archives} archive(s)")
+    elif not touched:
+        lines.insert(0, "nothing to pack")
+    if indexed_dirs:
+        lines.append(
+            f"index: {indexed_dirs} {INDEX_NAME} file(s) "
+            f"({indexed_files} files, {indexed_archives} archives)"
+        )
+    if not dry_run and len(detail) > 40:
+        lines.append(f"({len(detail)} dirs changed; per-dir detail suppressed)")
+    else:
+        lines.extend(detail)
+    if do_delete and touched and not dry_run:
+        lines.append(
+            "annex pointers removed; the objects stay in .git/annex/objects until "
+            "`git annex unused` + `git annex dropunused` (or `git annex drop`)"
+        )
+    elif touched and not dry_run:
+        lines.append("originals kept; rerun with --delete once the archives look right")
+    return (failed == 0), "\n".join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -469,6 +742,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-files", type=int, default=DEFAULT_MAX_FILES,
         help=f"max files allowed per data/ folder (default {DEFAULT_MAX_FILES})",
     )
+    pc.add_argument(
+        "--max-total-files", type=int, default=DEFAULT_MAX_FILES,
+        help=f"max files allowed across all data/ folders (default {DEFAULT_MAX_FILES})",
+    )
 
     pp = sub.add_parser(
         "pack", help="pack many small files in a directory into a few archives"
@@ -478,14 +755,11 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--delete", action="store_true", help="delete originals after verification")
     pp.add_argument("--keep", action="store_true", help="keep originals even if config says delete")
     pp.add_argument("--format", choices=FORMATS, help="archive format")
-    pp.add_argument("--max-size", help="files at or below this size are packed (e.g. 1MiB)")
-    pp.add_argument("--target-size", help="target uncompressed size per archive")
-    pp.add_argument("--target-files", type=int, help="max files per archive")
-    pp.add_argument("--min-files", type=int, help="auto mode: skip folders below this count")
-    pp.add_argument(
-        "--no-group-by-size", action="store_true", help="do not bucket files by size"
-    )
-    pp.add_argument("--no-recursive", action="store_true", help="auto mode: top data/ dir only")
+    pp.add_argument("--min-pack-files", type=int, help="pack a directory holding at least this many direct entries (files + subdirs)")
+    pp.add_argument("--min-pack-size", help="... or at least this many bytes (e.g. 1MiB; -1 disables)")
+    pp.add_argument("--max-pack-files", type=int, help="stop an archive at this file count")
+    pp.add_argument("--max-pack-size", help="... or at this uncompressed size (e.g. 256MiB)")
+    pp.add_argument("--no-recursive", action="store_true", help="only files directly in the target dir")
 
     pl = sub.add_parser("pipeline", help="pipeline commands").add_subparsers(
         dest="sub", required=True
@@ -510,23 +784,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             root = find_root(Path.cwd())
             if args.cmd == "check":
-                ok, msg = cmd_check(root, args.max_files)
+                ok, msg = cmd_check(root, args.max_files, args.max_total_files)
                 print(msg)
                 return 0 if ok else 1
             if args.cmd == "pack":
                 cfg = load_pack_config(root)
                 if args.format:
                     cfg["format"] = args.format
-                if args.max_size:
-                    cfg["max_size"] = args.max_size
-                if args.target_size:
-                    cfg["target_size"] = args.target_size
-                if args.target_files:
-                    cfg["target_files"] = args.target_files
-                if args.min_files is not None:
-                    cfg["min_files"] = args.min_files
-                if args.no_group_by_size:
-                    cfg["group_by_size"] = False
+                if args.min_pack_files is not None:
+                    cfg["min_pack_files"] = args.min_pack_files
+                if args.min_pack_size is not None:
+                    cfg["min_pack_size"] = args.min_pack_size
+                if args.max_pack_files is not None:
+                    cfg["max_pack_files"] = args.max_pack_files
+                if args.max_pack_size:
+                    cfg["max_pack_size"] = args.max_pack_size
                 delete = True if args.delete else (False if args.keep else None)
                 ok, msg = cmd_pack(
                     root,

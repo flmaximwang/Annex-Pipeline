@@ -1,6 +1,6 @@
 本工具为使用 Annex 管理一个会产生大量数据的设计流程提供工具，可用 uv 安装
 
-annex-pl init: 初始化仓库（.gitattributes 中将 data 文件夹设置为 largefiles）
+annex-pl init: 初始化仓库（.gitattributes 中将 data 文件夹设置为 largefiles，并确保 data/ 没被 .gitignore 忽略）
 annex-pl pipeline add: 添加一个 pipeline
 annex-pl procedure add: 添加一个步骤，并初始化步骤文件夹：scripts（含 main.sh）、library、node、data（进 annex）、report、README.md
 annex-pl check: git annex add 前的安全检查，data/ 下文件数超过阈值（默认 10000）就报错退出
@@ -55,22 +55,41 @@ tar/zip/zarr/hdf5 等少量文件。计数只做目录遍历，不读文件内�
 
 ## 打包小文件
 
-十万级的小文件会让 git 仓库坏掉。`annex-pl pack` 把同一目录里的小文件按大小分桶，
-再按体积/数量上限切分成少量归档：
+十万级的小文件会让 git 仓库坏掉。`annex-pl pack` 以**目录子树**为单位，从最深的目录往上扫：
+一个目录（含它下面所有文件）攒够门槛就把这些文件打包成少量归档，归档就写在这个目录里——
+原位置不动。目录本身不够门槛时，它下面的零散文件会继续往上一层合并，直到某一层够大为止。
 
 ```bash
-annex-pl pack --dry-run              # 只报告，不写任何东西
-annex-pl pack                        # 只打包 pipelines/**/data 下够数的目录
-annex-pl pack path/to/dir            # 指定目录（可多个）
-annex-pl pack --delete               # 归档校验通过后删除原文件
-annex-pl pack --min-files 50 --target-files 500 --target-size 64MiB
+annex-pl pack --dry-run                 # 只报告，不写任何东西
+annex-pl pack                           # 打包 pipelines/**/data 下够门槛的目录
+annex-pl pack path/to/dir               # 指定目录（可多个，默认递归子目录）
+annex-pl pack --delete                  # 归档校验通过后删除原文件
+annex-pl pack --no-recursive            # 只看目录第一层
+annex-pl pack --min-pack-size 64KiB --max-pack-size 128MiB --max-pack-files 500
 ```
 
-- 只看“小文件”：大于 `max_size` 的文件不动，符号链接（annex 指针）也不动。
-- 按大小分桶（`--no-group-by-size` 可关闭），保证同档大小的文件进同一个归档；
-  再按 `target_size` / `target_files` 切成 `packed-<大小档>-NNN.tar.gz`。
+两个门槛、两个上限，各自**满足其一**即可：
+
+- `min_pack_files` / `min_pack_size`：任意目录 `A` 按**直接子项 `A/B` 数量**（直接文件 + 含未打包文件的直接子目录，**不递归**展开文件数）达到 `min_pack_files`，或（当 `min_pack_size >= 0` 时）子树总大小达到 `min_pack_size`，就打包。默认 `min_pack_size = -1` 表示禁用体积门槛、仅按数量判断（少量大文件不必打包）。判断是**最深的目录优先**。
+- `max_pack_files` / `max_pack_size`：一个归档到文件数上限、或未压缩体积上限，就切下一个。
+- 没有“小文件才打包”的概念了：大文件一样进归档，单个文件超过 `max_pack_size` 就自己一个包。
+- 符号链接会被跟随：`git annex add` 之后的 annex 指针，打包进去的是它指向的真实内容。
+- 归档名是 `packed-NNN.tar.gz`，同目录已有同名就顺延成 `packed-NNN-2.tar.gz`。
+- 每个打包目录里生成一个 `packed-index.json`：`archives` 下按归档名记录成员文件与字节数，
+  查“某个文件进了哪个包”就在它自己的目录里看；已不存在的归档会在下次写入时自动剔除。
+- `annex-pl init` 还会往 `.gitignore` 末尾补一行 `!**/data/`：`git annex add` 会**静默跳过**
+  被 ignore 的文件，仓库里常见的 `data` 全局忽略规则会让整个 data 目录进不了 annex；补的否定
+  规则排在后面，后匹配者优先，所以 data/ 重新对 git 可见。
+- `annex-pl init` 会把 `**/data/**/packed-index.json annex.largefiles=nothing` 写进
+  `.gitattributes`（排在 `anything` 之后，后匹配者优先），所以索引走普通 git、可直接 grep，
+  归档照旧进 annex。
+- 归档里的成员保留相对路径（`run0/a.bin`），在归档所在目录 `tar -xzf` 就能还原整棵子树。
+- 已经在归档里的文件（按路径 + 字节数判断，索引存在就算）不会被重复打包；`--delete` 会把它们
+  一起删掉，所以重复跑是安全的。
+- `--delete` 之后，被搬空的子目录会一并清理掉，只留下归档和索引。
 - 每个归档写完会重新打开校验成员清单，校验失败就删掉归档并报错，不会丢数据。
 - 默认保留原文件；确认无误后用 `--delete` 再跑一次（或配置 `delete_originals = true`）。
+  删掉的原内容仍在 `.git/annex/objects` 里，要腾空间得 `git annex unused` + `git annex dropunused`。
 - 打包完跑 `annex-pl check`，文件数应降到阈值以下。
 
 ### config.toml
@@ -79,15 +98,16 @@ annex-pl pack --min-files 50 --target-files 500 --target-size 64MiB
 
 ```toml
 [pack]
-max_size = "1MiB"        # 小于等于这个大小的文件才会被打包
-target_size = "32MiB"    # 每个归档的目标未压缩体积
-target_files = 1000      # 每个归档最多多少个文件
-min_files = 100          # 自动模式：目录里小文件少于这个数就跳过
-format = "tar.gz"        # tar | tar.gz | tar.xz | zip
-group_by_size = true     # 先按大小分桶
-delete_originals = false # 校验通过后删除原文件
+min_pack_files = 100      # 目录直接子项 A/B 数 ≥ 它才打包
+min_pack_size = -1        # ... 或总大小 ≥ 它（-1 表示禁用，仅按数量计数）
+max_pack_files = 1000     # 单个归档文件数上限 ...（二者先到先切）
+max_pack_size = "256MiB"  # ... 或未压缩体积上限
+format = "tar.gz"         # tar | tar.gz | tar.xz | zip
+delete_originals = false  # 校验通过后删除原文件
 ```
 
+旧配置里的 `min_files` / `target_files` / `target_size` 会被自动映射到新键，`max_size` 和
+`group_by_size` 被忽略。
 命令行参数优先于配置；未知的 `[pack]` 键和非法 size 会直接报错。
 
 ## 开发
