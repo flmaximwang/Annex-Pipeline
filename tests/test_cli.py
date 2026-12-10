@@ -442,20 +442,26 @@ def test_pack_all_limits_support_minus_one(repo):
     for p in data.glob("packed-*"):
         p.unlink()
 
-    # both min thresholds -1 => no threshold: pack entire target dir (even nested subdirs)
+    # both min thresholds -1 => no threshold, still bottom-up recursive
     sub = data / "nested"
     sub.mkdir()
     (sub / "extra.bin").write_bytes(b"y" * 600)
     assert main(["pack", "--min-pack-files", "-1", "--min-pack-size", "-1"]) == 0
-    # 13 files split only by max limits (2500B => 2 files/archive => 7 archives), all at data/
+    assert len(list(sub.glob("packed-*.tar.gz"))) == 1
+    assert len(list(data.glob("packed-*.tar.gz"))) == 6
+    for p in data.rglob("packed-*"):
+        p.unlink()
+
+    # --whole with both min -1 => pack entire target dir at data/ without splitting subdirs
+    assert main(["pack", "--whole", "--min-pack-files", "-1", "--min-pack-size", "-1"]) == 0
     assert len(list(data.glob("packed-*.tar.gz"))) == 7
     assert not list(sub.glob("packed-*"))
     for p in data.glob("packed-*"):
         p.unlink()
 
-    # both min -1 AND both max -1 => unconditionally pack entire tree into 1 single archive
+    # --whole + both min -1 + both max -1 => unconditionally pack entire tree into 1 archive
     assert main([
-        "pack", "--delete",
+        "pack", "--whole", "--delete",
         "--min-pack-files", "-1",
         "--min-pack-size", "-1",
         "--max-pack-files", "-1",
@@ -463,6 +469,26 @@ def test_pack_all_limits_support_minus_one(repo):
     ]) == 0
     assert len(list(data.glob("packed-*.tar.gz"))) == 1
     assert not sub.exists()
+
+
+def test_pack_whole_respects_min_thresholds(repo):
+    main(["pipeline", "add", "d"])
+    main(["procedure", "add", "d", "s"])
+    data = repo / "pipelines/d/01-s/data"
+    for i in range(5):
+        sub = data / f"sub{i}"
+        sub.mkdir()
+        (sub / "a.bin").write_bytes(b"a" * 100)
+        (sub / "b.bin").write_bytes(b"b" * 100)
+
+    # --whole still obeys min_pack_files (5 direct entries < 10 -> does not pack)
+    assert main(["pack", "--whole", "--min-pack-files", "10"]) == 0
+    assert not list(data.rglob("packed-*"))
+
+    # with threshold met (5 >= 5), --whole packs all 10 files at data/ even if subdirs were >= 2
+    assert main(["pack", "--whole", "--min-pack-files", "5", "--delete"]) == 0
+    assert len(list(data.glob("packed-*.tar.gz"))) == 1
+    assert not list(data.glob("sub*"))
 
 
 def test_pack_config_all_minus_one_loads_and_rejects_invalid(repo):

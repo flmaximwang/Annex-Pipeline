@@ -488,11 +488,8 @@ def _write_index(d: Path, index: dict) -> tuple[int, int]:
     )
 
 
-def _dirs_deepest_first(root: Path, recursive: bool):
+def _dirs_deepest_first(root: Path):
     """Yield root and its subdirectories, deepest first (children before parents)."""
-    if not recursive:
-        yield root
-        return
     dirs = [Path(dp) for dp, _dn, _fn in os.walk(root)]
     dirs.sort(key=lambda p: (-len(p.parts), str(p)))
     yield from dirs
@@ -564,7 +561,7 @@ def cmd_pack(
     cfg: dict,
     dry_run: bool = False,
     delete: bool | None = None,
-    recursive: bool = True,
+    whole: bool = False,
 ) -> tuple[bool, str]:
     """Pack a directory's files into archives sitting in that directory.
 
@@ -611,7 +608,7 @@ def cmd_pack(
     claimed: set[Path] = set()
     for pack_root in roots:
         archived = _indexed_files(pack_root)
-        for d in _dirs_deepest_first(pack_root, recursive):
+        for d in _dirs_deepest_first(pack_root):
             found, d_links, d_broken = _scan_subtree(d)
             links += d_links
             broken += d_broken
@@ -643,14 +640,15 @@ def cmd_pack(
             total = sum(size for size, _rel, _path in fresh)
             direct_entries = len({mrel.split("/", 1)[0] for _size, mrel, _path in fresh})
             no_min = min_pack_files == -1 and min_pack_size == -1
-            if no_min:
-                # Both min thresholds disabled => no threshold: pack pack_root as a whole.
-                qualifies = bool(fresh) and (d == pack_root)
+            if whole and d != pack_root:
+                qualifies = False
+            elif no_min:
+                qualifies = bool(fresh)
             else:
                 count_ok = min_pack_files >= 0 and direct_entries >= min_pack_files
                 size_ok = min_pack_size >= 0 and total >= min_pack_size
                 qualifies = bool(fresh) and (count_ok or size_ok)
-            if found and not qualifies and not no_min:
+            if found and not qualifies and not no_min and not (whole and d != pack_root):
                 skipped_dirs += 1
 
             planned: list[tuple[Path, list[tuple[int, str, Path]]]] = []
@@ -717,7 +715,7 @@ def cmd_pack(
                 touched += 1
                 archives += len(planned)
                 detail.append(f"packed {rel}: {len(fresh)} files -> {len(planned)} archive(s)")
-        if do_delete and not dry_run and recursive:
+        if do_delete and not dry_run:
             _prune_empty_dirs(pack_root)
 
     lines = []
@@ -1084,7 +1082,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--min-pack-size", help="... or at least this many bytes (e.g. 1MiB; -1 = disable; both min -1 = no threshold)")
     pp.add_argument("--max-pack-files", type=int, help="stop an archive at this file count (-1 = unlimited)")
     pp.add_argument("--max-pack-size", help="... or at this uncompressed size (e.g. 256MiB; -1 = unlimited)")
-    pp.add_argument("--no-recursive", action="store_true", help="only files directly in the target dir")
+    pp.add_argument("--whole", action="store_true", help="pack each target directory as a whole unit without packing subdirs separately")
 
     pu = sub.add_parser(
         "unpack", help="unpack packed-* archives in place and remove their packed-index.json"
@@ -1140,7 +1138,7 @@ def main(argv: list[str] | None = None) -> int:
                     cfg,
                     dry_run=args.dry_run,
                     delete=delete,
-                    recursive=not args.no_recursive,
+                    whole=args.whole,
                 )
                 print(msg)
                 return 0 if ok else 1
