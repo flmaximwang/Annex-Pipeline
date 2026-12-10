@@ -70,8 +70,8 @@ annex-pl pack --min-pack-size 64KiB --max-pack-size 128MiB --max-pack-files 500
 
 两个门槛、两个上限，各自**满足其一**即可（`check` 与 `pack` 的所有数量/大小参数均支持设为 `-1` 表示不限制/禁用）：
 
-- `min_pack_files` / `min_pack_size`：任意目录 `A` 按**直接子项 `A/B` 数量**（直接文件 + 含未打包文件的直接子目录，**不递归**展开文件数）达到 `min_pack_files`，或（当 `min_pack_size >= 0` 时）子树总大小达到 `min_pack_size`，就打包。默认 `min_pack_size = -1` 表示禁用体积门槛、仅按数量判断（少量大文件不必打包）。判断是**最深的目录优先**。
-- `max_pack_files` / `max_pack_size`：一个归档到文件数上限、或未压缩体积上限，就切下一个；设为 `-1` 则不切分（整个目录打成单个归档）。
+- `min_pack_files` / `min_pack_size`：任意目录 `A` 按**直接子项 `A/B` 数量**（直接文件 + 含未打包文件的直接子目录，**不递归**展开文件数）达到 `min_pack_files`，或（当 `min_pack_size >= 0` 时）子树总大小达到 `min_pack_size`，就打包。默认 `min_pack_size = -1` 表示禁用体积门槛、仅按数量判断（少量大文件不必打包）；当**两个都设为 `-1`** 时表示**无门槛**，直接把目标根目录整棵打包（不拆分子目录）。判断是**最深的目录优先**。
+- `max_pack_files` / `max_pack_size`：一个归档到文件数上限、或未压缩体积上限，就切下一个；**两个都设为 `-1`** 则无论多大、多少文件都打包成 1 个归档。
 - 没有“小文件才打包”的概念了：大文件一样进归档，单个文件超过 `max_pack_size` 就自己一个包。
 - 符号链接会被跟随：`git annex add` 之后的 annex 指针，打包进去的是它指向的真实内容。
 - 归档名是 `packed-NNN.tar.gz`，同目录已有同名就顺延成 `packed-NNN-2.tar.gz`。
@@ -98,10 +98,10 @@ annex-pl pack --min-pack-size 64KiB --max-pack-size 128MiB --max-pack-files 500
 
 ```toml
 [pack]
-min_pack_files = 100      # 目录直接子项 A/B 数 ≥ 它才打包（-1 = 禁用）
-min_pack_size = -1        # ... 或总大小 ≥ 它（-1 = 禁用，仅按数量计数）
+min_pack_files = 100      # 目录直接子项 A/B 数 ≥ 它才打包（-1 = 禁用；min 双 -1 = 无门槛整包）
+min_pack_size = -1        # ... 或总大小 ≥ 它（-1 = 禁用；min 双 -1 = 无门槛整包）
 max_pack_files = 1000     # 单个归档文件数上限（-1 = 不限制）
-max_pack_size = "256MiB"  # ... 或未压缩体积上限（-1 = 不限制）
+max_pack_size = "256MiB"  # ... 或未压缩体积上限（-1 = 不限制；max 双 -1 = 始终打成 1 个）
 format = "tar.gz"         # tar | tar.gz | tar.xz | zip
 delete_originals = false  # 校验通过后删除原文件
 ```

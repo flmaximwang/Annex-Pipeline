@@ -442,18 +442,27 @@ def test_pack_all_limits_support_minus_one(repo):
     for p in data.glob("packed-*"):
         p.unlink()
 
-    # both min thresholds -1 => nothing qualifies
+    # both min thresholds -1 => no threshold: pack entire target dir (even nested subdirs)
+    sub = data / "nested"
+    sub.mkdir()
+    (sub / "extra.bin").write_bytes(b"y" * 600)
     assert main(["pack", "--min-pack-files", "-1", "--min-pack-size", "-1"]) == 0
-    assert not list(data.glob("packed-*"))
+    # 13 files split only by max limits (2500B => 2 files/archive => 7 archives), all at data/
+    assert len(list(data.glob("packed-*.tar.gz"))) == 7
+    assert not list(sub.glob("packed-*"))
+    for p in data.glob("packed-*"):
+        p.unlink()
 
-    # max_pack_files=-1 and max_pack_size=-1 => overrides config limits, single archive
+    # both min -1 AND both max -1 => unconditionally pack entire tree into 1 single archive
     assert main([
         "pack", "--delete",
-        "--min-pack-files", "1",
+        "--min-pack-files", "-1",
+        "--min-pack-size", "-1",
         "--max-pack-files", "-1",
         "--max-pack-size", "-1",
     ]) == 0
     assert len(list(data.glob("packed-*.tar.gz"))) == 1
+    assert not sub.exists()
 
 
 def test_pack_config_all_minus_one_loads_and_rejects_invalid(repo):
@@ -466,8 +475,8 @@ def test_pack_config_all_minus_one_loads_and_rejects_invalid(repo):
         "max_pack_size = -1\n"
     )
     data = _make_data(repo, n=5)
-    assert main(["pack"]) == 0
-    assert not list(data.glob("packed-*"))
+    assert main(["pack", "--delete"]) == 0
+    assert len(list(data.glob("packed-*.tar.gz"))) == 1
 
     # 0 or -2 are rejected cleanly
     assert main(["pack", "--min-pack-files", "0"]) == 1

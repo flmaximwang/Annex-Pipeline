@@ -641,10 +641,15 @@ def cmd_pack(
 
             total = sum(size for size, _rel, _path in fresh)
             direct_entries = len({mrel.split("/", 1)[0] for _size, mrel, _path in fresh})
-            count_ok = min_pack_files >= 0 and direct_entries >= min_pack_files
-            size_ok = min_pack_size >= 0 and total >= min_pack_size
-            qualifies = bool(fresh) and (count_ok or size_ok)
-            if found and not qualifies:
+            no_min = min_pack_files == -1 and min_pack_size == -1
+            if no_min:
+                # Both min thresholds disabled => no threshold: pack pack_root as a whole.
+                qualifies = bool(fresh) and (d == pack_root)
+            else:
+                count_ok = min_pack_files >= 0 and direct_entries >= min_pack_files
+                size_ok = min_pack_size >= 0 and total >= min_pack_size
+                qualifies = bool(fresh) and (count_ok or size_ok)
+            if found and not qualifies and not no_min:
                 skipped_dirs += 1
 
             planned: list[tuple[Path, list[tuple[int, str, Path]]]] = []
@@ -705,6 +710,8 @@ def cmd_pack(
                 indexed_dirs += 1
                 indexed_files += n_files
                 indexed_archives += n_archives
+            if do_delete and d != pack_root and not index["archives"]:
+                (d / INDEX_NAME).unlink(missing_ok=True)
             if qualifies and ok_dir:
                 touched += 1
                 archives += len(planned)
@@ -775,8 +782,8 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--delete", action="store_true", help="delete originals after verification")
     pp.add_argument("--keep", action="store_true", help="keep originals even if config says delete")
     pp.add_argument("--format", choices=FORMATS, help="archive format")
-    pp.add_argument("--min-pack-files", type=int, help="pack a directory holding at least this many direct entries (-1 = disabled)")
-    pp.add_argument("--min-pack-size", help="... or at least this many bytes (e.g. 1MiB; -1 = disabled)")
+    pp.add_argument("--min-pack-files", type=int, help="pack a directory holding at least this many direct entries (-1 = disable; both min -1 = no threshold)")
+    pp.add_argument("--min-pack-size", help="... or at least this many bytes (e.g. 1MiB; -1 = disable; both min -1 = no threshold)")
     pp.add_argument("--max-pack-files", type=int, help="stop an archive at this file count (-1 = unlimited)")
     pp.add_argument("--max-pack-size", help="... or at this uncompressed size (e.g. 256MiB; -1 = unlimited)")
     pp.add_argument("--no-recursive", action="store_true", help="only files directly in the target dir")
