@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import tarfile
 import tomllib
 import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 PIPELINES_DIR = "pipelines"
 PROCEDURE_SUBDIRS = ("scripts", "library", "node", "data", "report")
@@ -754,6 +755,303 @@ def cmd_pack(
     return (failed == 0), "\n".join(lines)
 
 
+def _safe_member_path(base: Path, name: str) -> Path:
+    p = PurePosixPath(name)
+    if not name or p.is_absolute() or ".." in p.parts:
+        raise AnnexPlError(f"unsafe archive member path: {name!r}")
+    dest = (base / p).resolve()
+    base_res = base.resolve()
+    if dest != base_res and not dest.is_relative_to(base_res):
+        raise AnnexPlError(f"unsafe archive member path escaping target: {name!r}")
+    return dest
+
+
+def _streams_equal(a, b, chunk_size: int = 65536) -> bool:
+    while True:
+        ca = a.read(chunk_size)
+        cb = b.read(chunk_size)
+        if ca != cb:
+            return False
+        if not ca:
+            return True
+
+
+def _check_existing_dest(dest: Path, expected_size: int, open_member, overwrite: bool) -> str:
+    """Return 'extract', 'skip', or raise AnnexPlError on conflict."""
+    if not dest.exists() and not dest.is_symlink():
+        return "extract"
+    if overwrite:
+        return "extract"
+    if dest.is_symlink() and not dest.exists():
+        raise AnnexPlError(
+            f"destination exists as broken symlink: {dest} (pass --overwrite to replace)"
+        )
+    if not dest.is_file():
+        raise AnnexPlError(
+            f"destination exists and is not a regular file: {dest} (pass --overwrite to replace)"
+        )
+    if dest.stat().st_size == expected_size:
+        with open_member() as src, dest.open("rb") as dst:
+            if _streams_equal(src, dst):
+                return "skip"
+    raise AnnexPlError(
+        f"destination already exists and differs: {dest} (pass --overwrite to replace)"
+    )
+
+
+def _extract_archive(archive: Path, dest_dir: Path, overwrite: bool, dry_run: bool) -> int:
+    """Extract and verify one archive into dest_dir; return member file count."""
+    fmt = _archive_fmt(archive.name)
+    if fmt is None:
+        raise AnnexPlError(f"unsupported archive format: {archive.name}")
+    src_path = archive.resolve()
+    planned: list[tuple[str, Path, int, str, int | None]] = []
+
+    if fmt == "zip":
+        with zipfile.ZipFile(src_path) as z:
+            for info in z.infolist():
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise AnnexPlError(f"unsafe symlink in archive {archive.name}: {info.filename!r}")
+                dest = _safe_member_path(dest_dir, info.filename)
+                if info.is_dir():
+                    continue
+                action = _check_existing_dest(
+                    dest, info.file_size, lambda i=info: z.open(i), overwrite
+                )
+                mode = (info.external_attr >> 16) & 0o777
+                planned.append((info.filename, dest, info.file_size, action, mode or None))
+            if dry_run:
+                return len(planned)
+            for name, dest, size, action, mode in planned:
+                if action == "skip":
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.is_symlink() or dest.exists():
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest)
+                    else:
+                        dest.unlink()
+                with z.open(name) as src, dest.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                if mode:
+                    try:
+                        dest.chmod(mode)
+                    except OSError:
+                        pass
+    else:
+        mode_str = {"tar": "r:", "tar.gz": "r:gz", "tar.xz": "r:xz"}[fmt]
+        with tarfile.open(src_path, mode_str) as t:
+            members = t.getmembers()
+            tar_actions: list[tuple[tarfile.TarInfo, Path, str]] = []
+            for m in members:
+                if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+                    raise AnnexPlError(f"unsafe entry in archive {archive.name}: {m.name!r}")
+                dest = _safe_member_path(dest_dir, m.name)
+                if m.isdir():
+                    continue
+                action = _check_existing_dest(
+                    dest, m.size, lambda mem=m: t.extractfile(mem), overwrite
+                )
+                tar_actions.append((m, dest, action))
+                planned.append((m.name, dest, m.size, action, None))
+            if dry_run:
+                return len(planned)
+            for m, dest, action in tar_actions:
+                if action == "skip":
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.is_symlink() or dest.exists():
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest)
+                    else:
+                        dest.unlink()
+                src = t.extractfile(m)
+                if src is None:
+                    raise AnnexPlError(f"failed reading {m.name!r} from {archive.name}")
+                with src, dest.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                try:
+                    dest.chmod(m.mode & 0o777)
+                except OSError:
+                    pass
+
+    for name, dest, size, _action, _mode in planned:
+        if not dest.is_file() or dest.stat().st_size != size:
+            raise AnnexPlError(f"verification failed after extracting {name} from {archive.name}")
+    return len(planned)
+
+
+def cmd_unpack(
+    root: Path,
+    targets: list[str],
+    dry_run: bool = False,
+    keep: bool = False,
+    overwrite: bool = False,
+    recursive: bool = True,
+) -> tuple[bool, str]:
+    """Unpack `packed-*` archives in place and delete them along with `packed-index.json`."""
+    dir_jobs: dict[Path, list[Path] | None] = {}
+    if targets:
+        for t in targets:
+            p = Path(t)
+            p = p if p.is_absolute() else Path.cwd() / p
+            if p.is_symlink() and not p.exists():
+                if _is_packed(p.name):
+                    raise AnnexPlError(f"archive content not present (run `git annex get`): {t}")
+                raise AnnexPlError(f"broken symlink: {t}")
+            if p.is_dir():
+                res = p.resolve()
+                dir_jobs.setdefault(res, None)
+            elif p.is_file() and _is_packed(p.name):
+                parent = p.parent.resolve()
+                arc = parent / p.name
+                existing = dir_jobs.get(parent, [])
+                if existing is not None:
+                    if arc not in existing:
+                        existing.append(arc)
+                    dir_jobs[parent] = existing
+            else:
+                if p.exists():
+                    raise AnnexPlError(f"not a directory or packed archive: {t}")
+                raise AnnexPlError(f"not found: {t}")
+    else:
+        for d in sorted((root / PIPELINES_DIR).rglob("data")):
+            if d.is_dir():
+                res = d.resolve()
+                if not any(res.is_relative_to(r) for r in dir_jobs):
+                    dir_jobs[res] = None
+
+    work_dirs: dict[Path, list[Path] | None] = {}
+    for base, explicit_archives in dir_jobs.items():
+        if explicit_archives is not None:
+            work_dirs[base] = sorted(explicit_archives)
+        else:
+            for d in _walk_dirs(base, recursive):
+                if d not in work_dirs:
+                    work_dirs[d] = None
+
+    detail: list[str] = []
+    unpacked_dirs = unpacked_archives = unpacked_files = 0
+    removed_archives = removed_indexes = failed = 0
+    annex_links = 0
+
+    for d, explicit in sorted(work_dirs.items(), key=lambda kv: str(kv[0])):
+        if explicit is not None:
+            candidates = explicit
+        else:
+            candidates = sorted(
+                p for p in d.iterdir()
+                if _is_packed(p.name) and (p.is_file() or p.is_symlink())
+            )
+        has_index = (d / INDEX_NAME).is_file()
+        if not candidates and not has_index:
+            continue
+        rel = d.relative_to(root) if d.is_relative_to(root) else d
+
+        dir_ok_archives = 0
+        dir_files = 0
+        dir_failed = False
+        unpacked_names: list[str] = []
+
+        for arc in candidates:
+            if arc.is_symlink() and not arc.exists():
+                failed += 1
+                dir_failed = True
+                detail.append(
+                    f"FAIL {rel}: missing annex content for {arc.name} (run `git annex get`)"
+                )
+                continue
+            try:
+                n = _extract_archive(arc, d, overwrite=overwrite, dry_run=dry_run)
+            except (AnnexPlError, OSError, tarfile.TarError, zipfile.BadZipFile) as e:
+                failed += 1
+                dir_failed = True
+                detail.append(f"FAIL {rel}: {arc.name}: {e}")
+                continue
+            dir_ok_archives += 1
+            dir_files += n
+            unpacked_names.append(arc.name)
+            if not dry_run and not keep:
+                if arc.is_symlink():
+                    annex_links += 1
+                arc.unlink(missing_ok=True)
+                removed_archives += 1
+
+        if dir_ok_archives:
+            unpacked_dirs += 1
+            unpacked_archives += dir_ok_archives
+            unpacked_files += dir_files
+            verb = "would unpack" if dry_run else "unpacked"
+            detail.append(f"{verb} {rel}: {dir_ok_archives} archive(s) -> {dir_files} file(s)")
+
+        if has_index:
+            remaining = [
+                p.name for p in d.iterdir()
+                if _is_packed(p.name) and (p.is_file() or p.is_symlink())
+            ]
+            if dry_run:
+                # Predict whether index would be removed after extracting all candidates
+                predicted_remaining = remaining if keep else [
+                    n for n in remaining if n not in unpacked_names
+                ]
+                if not predicted_remaining and not dir_failed:
+                    removed_indexes += 1
+                    if not dir_ok_archives:
+                        detail.append(f"would remove orphan index {rel / INDEX_NAME}")
+            elif not keep:
+                if not remaining:
+                    (d / INDEX_NAME).unlink(missing_ok=True)
+                    removed_indexes += 1
+                    if not dir_ok_archives and not dir_failed:
+                        detail.append(f"removed orphan index {rel / INDEX_NAME}")
+                elif unpacked_names:
+                    index = _load_index(d)
+                    changed = False
+                    for name in unpacked_names:
+                        if name in index["archives"]:
+                            del index["archives"][name]
+                            changed = True
+                    if changed:
+                        _write_index(d, index)
+
+    lines: list[str] = []
+    if dry_run:
+        if unpacked_dirs or removed_indexes:
+            lines.append(
+                f"would unpack {unpacked_dirs} dir(s) <- {unpacked_archives} archive(s) "
+                f"({unpacked_files} file(s))"
+            )
+            if not keep:
+                lines.append(
+                    f"would remove {unpacked_archives} archive(s) and "
+                    f"{removed_indexes} {INDEX_NAME} file(s)"
+                )
+        else:
+            lines.append("nothing to unpack")
+    else:
+        if unpacked_dirs or removed_indexes:
+            lines.append(
+                f"unpacked {unpacked_dirs} dir(s) <- {unpacked_archives} archive(s) "
+                f"({unpacked_files} file(s))"
+            )
+            if keep:
+                lines.append("archives kept (--keep)")
+            else:
+                lines.append(
+                    f"removed {removed_archives} archive(s) and "
+                    f"{removed_indexes} {INDEX_NAME} file(s)"
+                )
+        else:
+            lines.append("nothing to unpack")
+    lines.extend(detail)
+    if annex_links and not dry_run:
+        lines.append(
+            "annex archive pointers removed; the archive objects stay in .git/annex/objects "
+            "until `git annex unused` + `git annex dropunused`"
+        )
+    return (failed == 0), "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="annex-pl", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -787,6 +1085,15 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--max-pack-files", type=int, help="stop an archive at this file count (-1 = unlimited)")
     pp.add_argument("--max-pack-size", help="... or at this uncompressed size (e.g. 256MiB; -1 = unlimited)")
     pp.add_argument("--no-recursive", action="store_true", help="only files directly in the target dir")
+
+    pu = sub.add_parser(
+        "unpack", help="unpack packed-* archives in place and remove their packed-index.json"
+    )
+    pu.add_argument("targets", nargs="*", help="directories or packed-* archives to unpack (default: all pipelines/**/data)")
+    pu.add_argument("--dry-run", action="store_true", help="report only, write or delete nothing")
+    pu.add_argument("--keep", action="store_true", help="keep archive files and index after unpacking")
+    pu.add_argument("--overwrite", action="store_true", help="overwrite existing destination files that differ")
+    pu.add_argument("--no-recursive", action="store_true", help="only unpack archives directly in the target dir")
 
     pl = sub.add_parser("pipeline", help="pipeline commands").add_subparsers(
         dest="sub", required=True
@@ -833,6 +1140,17 @@ def main(argv: list[str] | None = None) -> int:
                     cfg,
                     dry_run=args.dry_run,
                     delete=delete,
+                    recursive=not args.no_recursive,
+                )
+                print(msg)
+                return 0 if ok else 1
+            if args.cmd == "unpack":
+                ok, msg = cmd_unpack(
+                    root,
+                    args.targets,
+                    dry_run=args.dry_run,
+                    keep=args.keep,
+                    overwrite=args.overwrite,
                     recursive=not args.no_recursive,
                 )
                 print(msg)

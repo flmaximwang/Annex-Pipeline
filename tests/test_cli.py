@@ -483,3 +483,128 @@ def test_pack_config_all_minus_one_loads_and_rejects_invalid(repo):
     assert main(["pack", "--max-pack-files", "-2"]) == 1
     assert main(["pack", "--max-pack-size", "-2"]) == 1
     assert main(["check", "--max-files", "0"]) == 1
+
+
+def test_unpack_restores_all_formats_and_deletes_archives_and_index(repo):
+    for fmt in ("tar", "tar.gz", "tar.xz", "zip"):
+        p_name = fmt.replace(".", "_")
+        main(["pipeline", "add", p_name])
+        main(["procedure", "add", p_name, "step"])
+        data = repo / f"pipelines/{p_name}/01-step/data"
+        sub = data / "nested" / "deep"
+        sub.mkdir(parents=True)
+        (data / "root.txt").write_text("hello-" + fmt)
+        (sub / "leaf.bin").write_bytes(b"\x01\x02" * 50)
+
+        assert main([
+            "pack", "--delete", "--format", fmt,
+            "--min-pack-files", "1", "--max-pack-files", "1",
+        ]) == 0
+        assert not (data / "root.txt").exists()
+        assert not (sub / "leaf.bin").exists()
+        assert (data / "packed-index.json").exists()
+        assert (sub / "packed-index.json").exists()
+        assert len(list(data.rglob("packed-*"))) == 4  # 2 archives + 2 indexes
+
+        assert main(["unpack", str(data)]) == 0
+        assert (data / "root.txt").read_text() == "hello-" + fmt
+        assert (sub / "leaf.bin").read_bytes() == b"\x01\x02" * 50
+        assert not list(data.rglob("packed-*"))
+
+
+def test_unpack_dry_run_and_keep(repo):
+    data = _make_data(repo, n=6)
+    assert main(["pack", "--delete", "--min-pack-files", "1"]) == 0
+    assert main(["unpack", "--dry-run"]) == 0
+    assert not (data / "f0000.bin").exists()
+    assert (data / "packed-index.json").exists()
+
+    assert main(["unpack", "--keep"]) == 0
+    assert (data / "f0000.bin").exists()
+    assert len(list(data.glob("packed-*.tar.gz"))) == 1
+    assert (data / "packed-index.json").exists()
+
+    assert main(["unpack"]) == 0
+    assert not list(data.glob("packed-*"))
+
+
+def test_unpack_conflict_requires_overwrite_and_identical_skips(repo):
+    data = _make_data(repo, n=4)
+    # pack without --delete -> originals identical on disk
+    assert main(["pack", "--min-pack-files", "1"]) == 0
+    assert main(["unpack"]) == 0
+    assert not list(data.glob("packed-*"))
+    assert (data / "f0000.bin").read_bytes() == b"x" * 10
+
+    # now pack with --delete, then write a conflicting file on disk
+    assert main(["pack", "--delete", "--min-pack-files", "1"]) == 0
+    (data / "f0000.bin").write_bytes(b"MODIFIED")
+    assert main(["unpack"]) == 1
+    assert (data / "f0000.bin").read_bytes() == b"MODIFIED"
+    assert (data / "packed-index.json").exists()
+
+    assert main(["unpack", "--overwrite"]) == 0
+    assert (data / "f0000.bin").read_bytes() == b"x" * 10
+    assert not list(data.glob("packed-*"))
+
+
+def test_unpack_single_archive_updates_index_and_orphan_index_removed(repo):
+    import json
+
+    data = _make_data(repo, n=4)
+    assert main(["pack", "--delete", "--min-pack-files", "1", "--max-pack-files", "2"]) == 0
+    arcs = sorted(data.glob("packed-*.tar.gz"))
+    assert len(arcs) == 2
+
+    # unpack just the first archive -> second archive and updated index remain
+    assert main(["unpack", str(arcs[0])]) == 0
+    assert not arcs[0].exists()
+    assert arcs[1].exists()
+    idx = json.loads((data / "packed-index.json").read_text())
+    assert list(idx["archives"]) == [arcs[1].name]
+
+    # unpack the second archive -> index is deleted too
+    assert main(["unpack", str(arcs[1])]) == 0
+    assert not (data / "packed-index.json").exists()
+
+    # orphan packed-index.json with no archives is cleaned up
+    (data / "packed-index.json").write_text('{"version": 1, "archives": {}}\n')
+    assert main(["unpack", str(data)]) == 0
+    assert not (data / "packed-index.json").exists()
+
+
+def test_unpack_annex_symlink_and_missing_content(repo):
+    data = _make_data(repo, n=3)
+    assert main(["pack", "--delete", "--min-pack-files", "1"]) == 0
+    arc = next(data.glob("packed-*.tar.gz"))
+    subprocess.run(["git", "annex", "add", str(arc)], cwd=repo, check=True)
+    assert arc.is_symlink()
+
+    # With annex object present locally, unpack extracts and removes pointer + index
+    assert main(["unpack", str(data)]) == 0
+    assert (data / "f0000.bin").read_bytes() == b"x" * 10
+    assert not list(data.glob("packed-*"))
+
+    # Broken annex pointer (missing content) fails without deleting pointer/index
+    broken = data / "packed-999.tar.gz"
+    broken.symlink_to(repo / ".git/annex/objects/missing/object")
+    (data / "packed-index.json").write_text('{"version": 1, "archives": {}}\n')
+    assert main(["unpack", str(data)]) == 1
+    assert broken.is_symlink()
+    assert (data / "packed-index.json").exists()
+
+
+def test_unpack_rejects_path_traversal(repo):
+    import tarfile
+
+    data = _make_data(repo, n=1)
+    bad_arc = data / "packed-001.tar.gz"
+    evil = repo / "evil.txt"
+    evil.write_text("bad")
+    with tarfile.open(bad_arc, "w:gz") as t:
+        t.add(evil, arcname="../escaped.txt")
+    evil.unlink()
+
+    assert main(["unpack", str(data)]) == 1
+    assert not (data.parent / "escaped.txt").exists()
+    assert bad_arc.exists()

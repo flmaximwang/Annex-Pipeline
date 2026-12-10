@@ -5,6 +5,7 @@ annex-pl pipeline add: 添加一个 pipeline
 annex-pl procedure add: 添加一个步骤，并初始化步骤文件夹：scripts（含 main.sh）、library、node、data（进 annex）、report、README.md
 annex-pl check: git annex add 前的安全检查，data/ 下文件数超过阈值（默认 10000）就报错退出
 annex-pl pack: 把同目录的大量零碎小文件按大小打包成少量归档，默认参数在项目根目录 config.toml 的 [pack] 里
+annex-pl unpack: 把已打包的 `packed-*` 归档原地解包还原，校验通过后删除归档与 `packed-index.json`
 
 ## 安装
 
@@ -109,6 +110,23 @@ delete_originals = false  # 校验通过后删除原文件
 旧配置里的 `min_files` / `target_files` / `target_size` 会被自动映射到新键，`max_size` 和
 `group_by_size` 被忽略。
 命令行参数优先于配置；未知的 `[pack]` 键和非法 size 会直接报错。
+
+## 解包还原
+
+需要把归档重新展开时运行 `annex-pl unpack`：
+
+```bash
+annex-pl unpack --dry-run               # 预览将要解包与删除的归档/索引
+annex-pl unpack                         # 展开所有 pipelines/**/data 下的 packed-* 并删除归档与 packed-index.json
+annex-pl unpack path/to/dir             # 指定目录（默认递归；--no-recursive 仅当前层）
+annex-pl unpack path/to/packed-001.tar.gz  # 只解包单个归档，并从 packed-index.json 中移除该条目
+annex-pl unpack --keep                  # 保留归档文件与 packed-index.json
+annex-pl unpack --overwrite             # 目标文件已存在且内容不同时强制覆盖
+```
+
+- 安全检查：拒绝越界路径（`..`/绝对路径）和压缩包内的软硬链接；若目标文件已存在且内容完全一致则跳过，内容不同会报错保护（需 `--overwrite`）。
+- 兼容 `git-annex` 指针：归档已被 `git annex add` 成软链接时，只要本地有对象内容即可直接解包；若本地缺少对象内容（悬空指针）会明确报错并保留指针与索引，请先 `git annex get`。
+- 删除归档软链接后，归档实体仍在 `.git/annex/objects` 中，如需释放空间可运行 `git annex unused` + `git annex dropunused`。
 
 ## 开发
 
