@@ -187,6 +187,21 @@ def test_pack_nested_run_is_idempotent(repo):
     assert len(list(data.glob("packed-*.tar.gz"))) == 1
 
 
+def test_pack_then_delete_prunes_nested_empty_dirs(repo):
+    main(["pipeline", "add", "d"])
+    main(["procedure", "add", "d", "s"])
+    data = repo / "pipelines/d/01-s/data"
+    for i in range(8):
+        sub = data / f"run{i}" / "inner"
+        sub.mkdir(parents=True)
+        (sub / "a.bin").write_bytes(b"x" * 100)
+    assert main(["pack", "--min-pack-files", "8"]) == 0
+    assert (data / "run0" / "inner" / "a.bin").exists()
+    assert main(["pack", "--min-pack-files", "8", "--delete"]) == 0
+    assert not list(data.glob("run*"))
+    assert len(list(data.glob("packed-*.tar.gz"))) == 1
+
+
 def test_pack_writes_index(repo):
     import json
 

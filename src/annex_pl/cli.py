@@ -709,6 +709,8 @@ def cmd_pack(
                 touched += 1
                 archives += len(planned)
                 detail.append(f"packed {rel}: {len(fresh)} files -> {len(planned)} archive(s)")
+        if do_delete and not dry_run and recursive:
+            _prune_empty_dirs(pack_root)
 
     lines = []
     if skipped_dirs:
