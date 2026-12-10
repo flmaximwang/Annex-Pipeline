@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "Annex_Pipeline",
+  "project_id": "db152a15-95fb-4dbf-9d6a-1b21008f19fb"
+}
