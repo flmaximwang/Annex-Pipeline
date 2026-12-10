@@ -52,20 +52,20 @@ _LEGACY_PACK_KEYS = {
 PACK_DEFAULTS = {
     "min_pack_files": 100,  # pack a directory holding at least this many direct entries (A/B)
     "min_pack_size": -1,  # ... or at least this many bytes (-1 disables size threshold)
-    "max_pack_files": 1000,  # no archive holds more files than this
-    "max_pack_size": "256MiB",  # ... and none is larger than this uncompressed
+    "max_pack_files": 1000,  # no archive holds more files than this (-1 = unlimited)
+    "max_pack_size": "256MiB",  # ... and none is larger than this uncompressed (-1 = unlimited)
     "format": "tar.gz",  # tar | tar.gz | tar.xz | zip
     "delete_originals": False,  # remove packed files after the archive is verified
 }
 FORMATS = ("tar", "tar.gz", "tar.xz", "zip")
 CONFIG_TEMPLATE = """# annex-pl configuration
-# [pack] defaults for `annex-pl pack`
+# [pack] defaults for `annex-pl pack` (-1 disables any threshold or limit)
 
 [pack]
 min_pack_files = 100      # pack a dir with at least this many direct entries (A/B)
-min_pack_size = -1        # ... or at least this much data (-1 disables, count only)
-max_pack_files = 1000     # stop an archive at this file count ... (either is enough)
-max_pack_size = "256MiB"  # ... or at this uncompressed size
+min_pack_size = -1        # ... or at least this much data (-1 = disabled)
+max_pack_files = 1000     # stop an archive at this file count (-1 = unlimited)
+max_pack_size = "256MiB"  # ... or at this uncompressed size (-1 = unlimited)
 format = "tar.gz"         # tar | tar.gz | tar.xz | zip
 delete_originals = false  # remove originals once the archive is verified
 """
@@ -221,8 +221,8 @@ def cmd_procedure_add(root: Path, pipeline: str, name: str) -> str:
 DEFAULT_MAX_FILES = 10_000
 
 
-def _count_files(top: Path, limit: int) -> int:
-    """Count files (symlinks included, not followed) under top; stop at limit+1."""
+def _count_files(top: Path, limit: int | None) -> int:
+    """Count files (symlinks included, not followed) under top; stop at limit+1 when limited."""
     n = 0
     stack = [top]
     while stack:
@@ -232,7 +232,7 @@ def _count_files(top: Path, limit: int) -> int:
                     stack.append(Path(e.path))
                 elif e.name != ".gitkeep":
                     n += 1
-                    if n > limit:
+                    if limit is not None and limit >= 0 and n > limit:
                         return n
     return n
 
@@ -240,21 +240,26 @@ def _count_files(top: Path, limit: int) -> int:
 def cmd_check(root: Path, max_files: int, max_total: int | None = None) -> tuple[bool, str]:
     """Safety check before `git annex add`: no data/ folder, and not the whole
     tree, may hold too many files - past that point the repository itself breaks."""
+    max_files = _parse_limit_count(max_files, "--max-files")
+    if max_total is not None:
+        max_total = _parse_limit_count(max_total, "--max-total-files")
     lines, bad, total = [], False, 0
     data_dirs = sorted(
         d for d in (root / PIPELINES_DIR).rglob("data") if d.is_dir()
     )
     for d in data_dirs:
-        n = _count_files(d, max_files)
+        n = _count_files(d, None if max_files < 0 else max_files)
         total += n
         rel = d.relative_to(root)
-        if n > max_files:
+        if max_files >= 0 and n > max_files:
             bad = True
             lines.append(f"FAIL {rel}: more than {max_files} files")
         else:
             lines.append(f"ok   {rel}: {n} files")
     if max_total is not None:
-        if total > max_total:
+        if max_total < 0:
+            lines.append(f"ok   total: {total} files in data/ (unlimited)")
+        elif total > max_total:
             bad = True
             lines.append(f"FAIL total: {total} files in data/ (limit {max_total})")
         else:
@@ -276,12 +281,24 @@ def parse_size(text) -> int:
     return int(float(m.group(1)) * _SIZE_MULT[m.group(2).lower()])
 
 
-def _parse_min_pack_size(val) -> int:
+def _parse_size_or_unlimited(val) -> int:
     if isinstance(val, bool):
         raise AnnexPlError(f"invalid size {val!r}: use -1 or e.g. 512K, 1MiB")
-    if (isinstance(val, int) and val < 0) or str(val).strip() == "-1":
+    if (isinstance(val, int) and val == -1) or (isinstance(val, str) and val.strip() == "-1"):
         return -1
     return parse_size(val)
+
+
+def _parse_limit_count(val, name: str) -> int:
+    if isinstance(val, bool):
+        raise AnnexPlError(f"{name} must be >= 1 or -1")
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        raise AnnexPlError(f"invalid {name} {val!r}: must be >= 1 or -1")
+    if n == -1 or n >= 1:
+        return n
+    raise AnnexPlError(f"{name} must be >= 1 or -1")
 
 
 def human_size(n: int) -> str:
@@ -314,9 +331,9 @@ def load_pack_config(root: Path) -> dict:
     if cfg["format"] not in FORMATS:
         raise AnnexPlError(f"unsupported format {cfg['format']!r}: choose from {', '.join(FORMATS)}")
     for key in ("min_pack_files", "max_pack_files"):
-        if int(cfg[key]) < 1:
-            raise AnnexPlError(f"[pack] {key} must be >= 1")
-    _parse_min_pack_size(cfg["min_pack_size"])
+        _parse_limit_count(cfg[key], f"[pack] {key}")
+    _parse_size_or_unlimited(cfg["min_pack_size"])
+    _parse_size_or_unlimited(cfg["max_pack_size"])
     return cfg
 
 
@@ -372,10 +389,12 @@ def _walk_dirs(root: Path, recursive: bool):
 
 
 def _chunks(files, max_pack_size: int, max_pack_files: int):
-    """Split by size then count: an archive stops at whichever limit comes first."""
+    """Split by size then count: an archive stops at whichever limit comes first (-1 = unlimited)."""
     chunk, chunk_size = [], 0
     for size, name, path in files:
-        if chunk and (chunk_size + size > max_pack_size or len(chunk) >= max_pack_files):
+        hit_size = max_pack_size >= 0 and chunk_size + size > max_pack_size
+        hit_files = max_pack_files >= 0 and len(chunk) >= max_pack_files
+        if chunk and (hit_size or hit_files):
             yield chunk
             chunk, chunk_size = [], 0
         chunk.append((size, name, path))
@@ -559,10 +578,10 @@ def cmd_pack(
     directory, so extracting the archive in place restores the tree. Each packed
     directory gets its own `packed-index.json` mapping archive -> members.
     """
-    min_pack_files = int(cfg["min_pack_files"])
-    min_pack_size = _parse_min_pack_size(cfg["min_pack_size"])
-    max_pack_files = int(cfg["max_pack_files"])
-    max_pack_size = parse_size(cfg["max_pack_size"])
+    min_pack_files = _parse_limit_count(cfg["min_pack_files"], "min_pack_files")
+    min_pack_size = _parse_size_or_unlimited(cfg["min_pack_size"])
+    max_pack_files = _parse_limit_count(cfg["max_pack_files"], "max_pack_files")
+    max_pack_size = _parse_size_or_unlimited(cfg["max_pack_size"])
     fmt = cfg["format"]
     suffix = _archive_suffix(fmt)
     if delete is None:
@@ -622,10 +641,9 @@ def cmd_pack(
 
             total = sum(size for size, _rel, _path in fresh)
             direct_entries = len({mrel.split("/", 1)[0] for _size, mrel, _path in fresh})
-            qualifies = bool(fresh) and (
-                direct_entries >= min_pack_files
-                or (min_pack_size >= 0 and total >= min_pack_size)
-            )
+            count_ok = min_pack_files >= 0 and direct_entries >= min_pack_files
+            size_ok = min_pack_size >= 0 and total >= min_pack_size
+            qualifies = bool(fresh) and (count_ok or size_ok)
             if found and not qualifies:
                 skipped_dirs += 1
 
@@ -740,11 +758,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pc.add_argument(
         "--max-files", type=int, default=DEFAULT_MAX_FILES,
-        help=f"max files allowed per data/ folder (default {DEFAULT_MAX_FILES})",
+        help=f"max files allowed per data/ folder (default {DEFAULT_MAX_FILES}; -1 = unlimited)",
     )
     pc.add_argument(
         "--max-total-files", type=int, default=DEFAULT_MAX_FILES,
-        help=f"max files allowed across all data/ folders (default {DEFAULT_MAX_FILES})",
+        help=f"max files allowed across all data/ folders (default {DEFAULT_MAX_FILES}; -1 = unlimited)",
     )
 
     pp = sub.add_parser(
@@ -755,10 +773,10 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--delete", action="store_true", help="delete originals after verification")
     pp.add_argument("--keep", action="store_true", help="keep originals even if config says delete")
     pp.add_argument("--format", choices=FORMATS, help="archive format")
-    pp.add_argument("--min-pack-files", type=int, help="pack a directory holding at least this many direct entries (files + subdirs)")
-    pp.add_argument("--min-pack-size", help="... or at least this many bytes (e.g. 1MiB; -1 disables)")
-    pp.add_argument("--max-pack-files", type=int, help="stop an archive at this file count")
-    pp.add_argument("--max-pack-size", help="... or at this uncompressed size (e.g. 256MiB)")
+    pp.add_argument("--min-pack-files", type=int, help="pack a directory holding at least this many direct entries (-1 = disabled)")
+    pp.add_argument("--min-pack-size", help="... or at least this many bytes (e.g. 1MiB; -1 = disabled)")
+    pp.add_argument("--max-pack-files", type=int, help="stop an archive at this file count (-1 = unlimited)")
+    pp.add_argument("--max-pack-size", help="... or at this uncompressed size (e.g. 256MiB; -1 = unlimited)")
     pp.add_argument("--no-recursive", action="store_true", help="only files directly in the target dir")
 
     pl = sub.add_parser("pipeline", help="pipeline commands").add_subparsers(
@@ -797,7 +815,7 @@ def main(argv: list[str] | None = None) -> int:
                     cfg["min_pack_size"] = args.min_pack_size
                 if args.max_pack_files is not None:
                     cfg["max_pack_files"] = args.max_pack_files
-                if args.max_pack_size:
+                if args.max_pack_size is not None:
                     cfg["max_pack_size"] = args.max_pack_size
                 delete = True if args.delete else (False if args.keep else None)
                 ok, msg = cmd_pack(

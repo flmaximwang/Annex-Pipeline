@@ -399,3 +399,63 @@ def test_init_unignores_data_dirs(tmp_path, monkeypatch):
         ).returncode == 1
         subprocess.run(["git", "annex", "add", str(f)], cwd=tmp_path, check=True)
         assert f.is_symlink()  # annex really took it, not silently skipped
+
+
+def test_check_minus_one_means_unlimited(repo, capsys):
+    data = _make_data(repo, n=5)
+    assert main(["check", "--max-files", "-1", "--max-total-files", "-1"]) == 0
+    out = capsys.readouterr().out
+    assert "5 files" in out and "unlimited" in out
+    # per-dir unlimited, total still enforced
+    assert main(["check", "--max-files", "-1", "--max-total-files", "4"]) == 1
+    # total unlimited, per-dir still enforced
+    assert main(["check", "--max-files", "4", "--max-total-files", "-1"]) == 1
+    assert data.exists()
+
+
+def test_pack_all_limits_support_minus_one(repo):
+    cfg = repo / "config.toml"
+    cfg.write_text(
+        cfg.read_text()
+        .replace("max_pack_files = 1000", "max_pack_files = 5")
+        .replace('max_pack_size = "256MiB"', 'max_pack_size = "2500"')
+    )
+    data = _make_data(repo, n=12, size=lambda i: 1000)
+    # min_pack_files=-1 disables count trigger; size trigger still works
+    assert main(["pack", "--min-pack-files", "-1", "--min-pack-size", "5KiB"]) == 0
+    assert len(list(data.glob("packed-*.tar.gz"))) == 6
+    for p in data.glob("packed-*"):
+        p.unlink()
+
+    # both min thresholds -1 => nothing qualifies
+    assert main(["pack", "--min-pack-files", "-1", "--min-pack-size", "-1"]) == 0
+    assert not list(data.glob("packed-*"))
+
+    # max_pack_files=-1 and max_pack_size=-1 => overrides config limits, single archive
+    assert main([
+        "pack", "--delete",
+        "--min-pack-files", "1",
+        "--max-pack-files", "-1",
+        "--max-pack-size", "-1",
+    ]) == 0
+    assert len(list(data.glob("packed-*.tar.gz"))) == 1
+
+
+def test_pack_config_all_minus_one_loads_and_rejects_invalid(repo):
+    cfg = repo / "config.toml"
+    cfg.write_text(
+        "[pack]\n"
+        "min_pack_files = -1\n"
+        "min_pack_size = -1\n"
+        "max_pack_files = -1\n"
+        "max_pack_size = -1\n"
+    )
+    data = _make_data(repo, n=5)
+    assert main(["pack"]) == 0
+    assert not list(data.glob("packed-*"))
+
+    # 0 or -2 are rejected cleanly
+    assert main(["pack", "--min-pack-files", "0"]) == 1
+    assert main(["pack", "--max-pack-files", "-2"]) == 1
+    assert main(["pack", "--max-pack-size", "-2"]) == 1
+    assert main(["check", "--max-files", "0"]) == 1
