@@ -24,8 +24,28 @@ import sys
 import tarfile
 import tomllib
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+
+from annex_pl.archive import (
+    ArchiveError,
+    FORMATS,
+    archive_fmt,
+    archive_members,
+    archive_suffix,
+    effective_jobs,
+    hash_stream,
+    is_packed,
+    iter_archive_member_sigs,
+    open_tar_read,
+    parse_compress_level,
+    parse_jobs,
+    plan_parallelism,
+    resolve_compress_level,
+    verify_archive,
+    write_archive,
+)
 
 PIPELINES_DIR = "pipelines"
 PROCEDURE_SUBDIRS = ("scripts", "library", "node", "data", "report")
@@ -55,10 +75,11 @@ PACK_DEFAULTS = {
     "min_pack_size": -1,  # ... or at least this many bytes (-1 disables size threshold)
     "max_pack_files": 1000,  # no archive holds more files than this (-1 = unlimited)
     "max_pack_size": "256MiB",  # ... and none is larger than this uncompressed (-1 = unlimited)
-    "format": "tar.gz",  # tar | tar.gz | tar.xz | zip
+    "format": "tar.zst",  # tar | tar.gz | tar.zst | tar.xz | zip
+    "compress_level": "auto",  # "auto" (zstd=3, gzip=6, xz=6, zip=6) or integer level
+    "jobs": 0,  # 0 = auto (CPU cores), 1 = single worker
     "delete_originals": False,  # remove packed files after the archive is verified
 }
-FORMATS = ("tar", "tar.gz", "tar.xz", "zip")
 CONFIG_TEMPLATE = """# annex-pl configuration
 # [pack] defaults for `annex-pl pack` (-1 disables any threshold or limit)
 
@@ -67,7 +88,9 @@ min_pack_files = 100      # pack a dir with at least this many direct entries (A
 min_pack_size = -1        # ... or at least this much data (-1 = disabled)
 max_pack_files = 1000     # stop an archive at this file count (-1 = unlimited)
 max_pack_size = "256MiB"  # ... or at this uncompressed size (-1 = unlimited)
-format = "tar.gz"         # tar | tar.gz | tar.xz | zip
+format = "tar.zst"        # tar | tar.gz | tar.zst | tar.xz | zip
+compress_level = "auto"   # "auto" (zstd=3, gzip=6, xz=6, zip=6) or integer level
+jobs = 0                  # 0 = auto (CPU cores), 1 = single worker
 delete_originals = false  # remove originals once the archive is verified
 """
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgGtT]?)(?:i?[bB])?\s*$")
@@ -331,6 +354,12 @@ def load_pack_config(root: Path) -> dict:
         cfg.update(section)
     if cfg["format"] not in FORMATS:
         raise AnnexPlError(f"unsupported format {cfg['format']!r}: choose from {', '.join(FORMATS)}")
+    try:
+        cfg["compress_level"] = parse_compress_level(cfg["compress_level"])
+        resolve_compress_level(cfg["format"], cfg["compress_level"])
+        cfg["jobs"] = parse_jobs(cfg["jobs"])
+    except ArchiveError as e:
+        raise AnnexPlError(str(e)) from e
     for key in ("min_pack_files", "max_pack_files"):
         _parse_limit_count(cfg[key], f"[pack] {key}")
     _parse_size_or_unlimited(cfg["min_pack_size"])
@@ -339,13 +368,11 @@ def load_pack_config(root: Path) -> dict:
 
 
 def _archive_suffix(fmt: str) -> str:
-    return ".zip" if fmt == "zip" else "." + fmt
+    return archive_suffix(fmt)
 
 
 def _is_packed(name: str) -> bool:
-    return name.startswith("packed-") and name.endswith(
-        (".tar", ".tar.gz", ".tar.xz", ".zip")
-    )
+    return is_packed(name)
 
 
 def _dir_files(d: Path) -> tuple[list[tuple[int, str, Path]], int, int]:
@@ -405,54 +432,30 @@ def _chunks(files, max_pack_size: int, max_pack_files: int):
 
 
 def _verify(archive: Path, fmt: str, names: list[str]) -> bool:
-    if fmt == "zip":
-        with zipfile.ZipFile(archive) as z:
-            got = z.namelist()
-    else:
-        with tarfile.open(archive, "r:*") as t:
-            got = t.getnames()
-    return sorted(got) == sorted(names)
+    return verify_archive(archive, fmt, names)
 
 
-def _write_archive(archive: Path, items: list[tuple[str, Path]], fmt: str) -> None:
+def _write_archive(
+    archive: Path,
+    items: list[tuple[str, Path]],
+    fmt: str,
+    compress_level: int | str = "auto",
+    threads: int = 0,
+) -> None:
     """Write (archive member name, source path) pairs.
 
     Sources are resolved so that annex pointer symlinks contribute their content
     instead of being stored as symlinks.
     """
-    if fmt == "zip":
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-            for name, p in items:
-                z.write(p.resolve(), name)
-    else:
-        mode = {"tar": "w", "tar.gz": "w:gz", "tar.xz": "w:xz"}[fmt]
-        with tarfile.open(archive, mode) as t:
-            for name, p in items:
-                t.add(p.resolve(), arcname=name)
+    write_archive(archive, items, fmt, compress_level=compress_level, threads=threads)
 
 
 def _archive_fmt(name: str) -> str | None:
-    for suffix, fmt in (
-        (".tar.gz", "tar.gz"),
-        (".tar.xz", "tar.xz"),
-        (".tar", "tar"),
-        (".zip", "zip"),
-    ):
-        if name.endswith(suffix):
-            return fmt
-    return None
+    return archive_fmt(name)
 
 
 def _archive_members(path: Path) -> dict[str, int]:
-    fmt = _archive_fmt(path.name)
-    if fmt is None:
-        return {}
-    if fmt == "zip":
-        with zipfile.ZipFile(path) as z:
-            return {i.filename: i.file_size for i in z.infolist() if not i.is_dir()}
-    mode = {"tar": "r:", "tar.gz": "r:gz", "tar.xz": "r:xz"}[fmt]
-    with tarfile.open(path, mode) as t:
-        return {m.name: m.size for m in t.getmembers() if m.isfile()}
+    return archive_members(path)
 
 
 def _archive_entry(path: Path) -> dict:
@@ -555,6 +558,35 @@ def _prune_empty_dirs(d: Path) -> int:
     return removed
 
 
+def _pack_one_chunk(
+    archive: Path,
+    items: list[tuple[str, Path]],
+    fmt: str,
+    compress_level: int | str | None,
+    threads: int,
+) -> bool:
+    try:
+        _write_archive(
+            archive,
+            items,
+            fmt,
+            compress_level="auto" if compress_level is None else compress_level,
+            threads=threads,
+        )
+    except (OSError, ArchiveError) as e:
+        archive.unlink(missing_ok=True)
+        raise AnnexPlError(f"failed writing {archive}: {e}") from e
+    try:
+        ok = _verify(archive, fmt, [name for name, _p in items])
+    except (OSError, ArchiveError, tarfile.TarError, zipfile.BadZipFile):
+        archive.unlink(missing_ok=True)
+        return False
+    if not ok:
+        archive.unlink(missing_ok=True)
+        return False
+    return True
+
+
 def cmd_pack(
     root: Path,
     targets: list[str],
@@ -582,6 +614,11 @@ def cmd_pack(
     max_pack_size = _parse_size_or_unlimited(cfg["max_pack_size"])
     fmt = cfg["format"]
     suffix = _archive_suffix(fmt)
+    try:
+        jobs = parse_jobs(cfg.get("jobs", 0))
+        compress_level = resolve_compress_level(fmt, cfg.get("compress_level", "auto"))
+    except ArchiveError as e:
+        raise AnnexPlError(str(e)) from e
     if delete is None:
         delete = bool(cfg["delete_originals"])
     do_delete = delete
@@ -672,19 +709,44 @@ def cmd_pack(
                 continue
 
             ok_dir = True
-            for archive, chunk in planned:
-                items = [(mrel, path) for _size, mrel, path in chunk]
-                try:
-                    _write_archive(archive, items, fmt)
-                    if not _verify(archive, fmt, [name for name, _p in items]):
-                        archive.unlink(missing_ok=True)
-                        failed += 1
-                        ok_dir = False
-                        detail.append(f"FAIL {rel}: verification failed for {archive.name}")
-                        continue
-                except OSError as e:
-                    archive.unlink(missing_ok=True)
-                    raise AnnexPlError(f"failed writing {archive}: {e}")
+            workers, compressor_threads = plan_parallelism(len(planned), jobs)
+            chunk_args = [
+                (archive, [(mrel, path) for _size, mrel, path in chunk])
+                for archive, chunk in planned
+            ]
+            if workers <= 1 or len(chunk_args) <= 1:
+                results = [
+                    _pack_one_chunk(
+                        archive, items, fmt, compress_level, compressor_threads
+                    )
+                    for archive, items in chunk_args
+                ]
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    futures = [
+                        ex.submit(
+                            _pack_one_chunk,
+                            archive,
+                            items,
+                            fmt,
+                            compress_level,
+                            compressor_threads,
+                        )
+                        for archive, items in chunk_args
+                    ]
+                    try:
+                        results = [f.result() for f in futures]
+                    except BaseException:
+                        for f in futures:
+                            f.cancel()
+                        raise
+
+            for (archive, chunk), ok in zip(planned, results):
+                if not ok:
+                    failed += 1
+                    ok_dir = False
+                    detail.append(f"FAIL {rel}: verification failed for {archive.name}")
+                    continue
                 index["archives"][archive.name] = {
                     "files": len(chunk),
                     "bytes": sum(size for size, _rel, _path in chunk),
@@ -837,11 +899,8 @@ def _extract_archive(archive: Path, dest_dir: Path, overwrite: bool, dry_run: bo
                     except OSError:
                         pass
     else:
-        mode_str = {"tar": "r:", "tar.gz": "r:gz", "tar.xz": "r:xz"}[fmt]
-        with tarfile.open(src_path, mode_str) as t:
-            members = t.getmembers()
-            tar_actions: list[tuple[tarfile.TarInfo, Path, str]] = []
-            for m in members:
+        with open_tar_read(src_path, fmt) as t:
+            for m in t:
                 if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
                     raise AnnexPlError(f"unsafe entry in archive {archive.name}: {m.name!r}")
                 dest = _safe_member_path(dest_dir, m.name)
@@ -850,28 +909,34 @@ def _extract_archive(archive: Path, dest_dir: Path, overwrite: bool, dry_run: bo
                 action = _check_existing_dest(
                     dest, m.size, lambda mem=m: t.extractfile(mem), overwrite
                 )
-                tar_actions.append((m, dest, action))
-                planned.append((m.name, dest, m.size, action, None))
-            if dry_run:
-                return len(planned)
-            for m, dest, action in tar_actions:
-                if action == "skip":
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if dest.is_symlink() or dest.exists():
-                    if dest.is_dir() and not dest.is_symlink():
-                        shutil.rmtree(dest)
-                    else:
-                        dest.unlink()
-                src = t.extractfile(m)
-                if src is None:
-                    raise AnnexPlError(f"failed reading {m.name!r} from {archive.name}")
-                with src, dest.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                try:
-                    dest.chmod(m.mode & 0o777)
-                except OSError:
-                    pass
+                planned.append((m.name, dest, m.size, action, m.mode & 0o777))
+        if dry_run:
+            return len(planned)
+        if any(action != "skip" for _name, _dest, _size, action, _mode in planned):
+            with open_tar_read(src_path, fmt) as t:
+                idx = 0
+                for m in t:
+                    if not m.isfile():
+                        continue
+                    name, dest, _size, action, mode = planned[idx]
+                    idx += 1
+                    if action == "skip":
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if dest.is_symlink() or dest.exists():
+                        if dest.is_dir() and not dest.is_symlink():
+                            shutil.rmtree(dest)
+                        else:
+                            dest.unlink()
+                    src = t.extractfile(m)
+                    if src is None:
+                        raise AnnexPlError(f"failed reading {name!r} from {archive.name}")
+                    with src, dest.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    try:
+                        dest.chmod(mode if mode is not None else 0)
+                    except OSError:
+                        pass
 
     for name, dest, size, _action, _mode in planned:
         if not dest.is_file() or dest.stat().st_size != size:
@@ -961,7 +1026,7 @@ def cmd_unpack(
                 continue
             try:
                 n = _extract_archive(arc, d, overwrite=overwrite, dry_run=dry_run)
-            except (AnnexPlError, OSError, tarfile.TarError, zipfile.BadZipFile) as e:
+            except (AnnexPlError, ArchiveError, OSError, tarfile.TarError, zipfile.BadZipFile) as e:
                 failed += 1
                 dir_failed = True
                 detail.append(f"FAIL {rel}: {arc.name}: {e}")
@@ -1050,6 +1115,499 @@ def cmd_unpack(
     return (failed == 0), "\n".join(lines)
 
 
+_SHA256_KEY_RE = re.compile(r"^SHA256E?-s(\d+)--([0-9a-f]{64})(?:\..*)?$")
+
+
+def _parse_sha256_key(key: str) -> tuple[int, str] | None:
+    m = _SHA256_KEY_RE.match(key)
+    return (int(m.group(1)), m.group(2)) if m else None
+
+
+def _hash_stream(stream, chunk_size: int = 65536) -> tuple[int, str]:
+    return hash_stream(stream, chunk_size=chunk_size)
+
+
+def _hash_file(path: Path) -> tuple[int, str]:
+    with path.open("rb") as f:
+        return _hash_stream(f)
+
+
+def _iter_archive_member_sigs(archive: Path, fmt: str) -> list[tuple[str, int, str]]:
+    """Return [(member_name, size, sha256)] for regular file members inside archive."""
+    return iter_archive_member_sigs(archive, fmt)
+
+
+def _git_annex_unused(root: Path) -> list[tuple[int, str]]:
+    """Run `git annex unused --json` and return sorted [(number, key)]."""
+    try:
+        r = subprocess.run(
+            ["git", "annex", "unused", "--json"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        raise AnnexPlError("command not found: git")
+    if r.returncode != 0:
+        msg = r.stderr.strip() or r.stdout.strip() or f"exit code {r.returncode}"
+        raise AnnexPlError(f"git annex unused failed: {msg}")
+    unused_map: dict[int, str] = {}
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError as e:
+            raise AnnexPlError(f"invalid JSON from git annex unused: {e}")
+        if isinstance(obj, dict):
+            if obj.get("error-messages"):
+                raise AnnexPlError(
+                    f"git annex unused reported errors: {'; '.join(map(str, obj['error-messages']))}"
+                )
+            for num_str, key in (obj.get("unused-list") or {}).items():
+                unused_map[int(num_str)] = key
+    return sorted(unused_map.items())
+
+
+def _content_locations(root: Path, keys: list[str]) -> dict[str, Path]:
+    """Batch-resolve local `.git/annex/objects/...` paths for annex keys."""
+    if not keys:
+        return {}
+    try:
+        r = subprocess.run(
+            ["git", "annex", "contentlocation", "--batch"],
+            cwd=root,
+            input="\n".join(keys) + "\n",
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        raise AnnexPlError("command not found: git")
+    if r.returncode != 0:
+        msg = r.stderr.strip() or r.stdout.strip() or f"exit code {r.returncode}"
+        raise AnnexPlError(f"git annex contentlocation failed: {msg}")
+    raw_lines = r.stdout[:-1].split("\n") if r.stdout.endswith("\n") else r.stdout.splitlines()
+    out: dict[str, Path] = {}
+    for key, rel in zip(keys, raw_lines):
+        if rel:
+            out[key] = root / rel
+    return out
+
+
+def _collect_archive_targets(
+    root: Path, targets: list[str]
+) -> tuple[list[Path], list[tuple[Path, str]], list[Path]]:
+    """Return (active_archives, unreadable_archives, worktree_scan_roots)."""
+    archives: list[Path] = []
+    seen_archives: set[Path] = set()
+    unreadable: list[tuple[Path, str]] = []
+    wt_roots: list[Path] = []
+
+    def _add_archive(p: Path) -> None:
+        norm = p.parent.resolve() / p.name
+        if norm not in seen_archives:
+            seen_archives.add(norm)
+            archives.append(norm)
+
+    def _walk_for_archives(base: Path) -> None:
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            dp = Path(dirpath)
+            for name in sorted(filenames):
+                if not _is_packed(name):
+                    continue
+                p = dp / name
+                if p.is_symlink() and not p.exists():
+                    unreadable.append((p, "missing annex content (run `git annex get`)"))
+                elif p.is_file():
+                    _add_archive(p)
+
+    if targets:
+        for t in targets:
+            p = Path(t)
+            p = p if p.is_absolute() else Path.cwd() / p
+            if p.is_symlink() and not p.exists():
+                if _is_packed(p.name):
+                    unreadable.append((p, "missing annex content (run `git annex get`)"))
+                    continue
+                raise AnnexPlError(f"broken symlink: {t}")
+            if p.is_dir():
+                res = p.resolve()
+                if res not in wt_roots:
+                    wt_roots.append(res)
+                _walk_for_archives(res)
+            elif p.is_file() and _is_packed(p.name):
+                _add_archive(p)
+                parent = p.parent.resolve()
+                if parent not in wt_roots:
+                    wt_roots.append(parent)
+            elif p.exists():
+                raise AnnexPlError(f"not a directory or packed archive: {t}")
+            else:
+                raise AnnexPlError(f"not found: {t}")
+    else:
+        wt_roots.append(root)
+        _walk_for_archives(root)
+
+    archives.sort()
+    return archives, unreadable, wt_roots
+
+
+def _format_number_ranges(nums: list[int]) -> list[str]:
+    if not nums:
+        return []
+    tokens: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            tokens.append(f"{start}-{prev}" if prev > start else str(start))
+            start = prev = n
+    tokens.append(f"{start}-{prev}" if prev > start else str(start))
+    return tokens
+
+
+def cmd_unused(
+    root: Path,
+    targets: list[str],
+    allow_legacy_pack: bool = False,
+    verbose: bool = False,
+    as_json: bool = False,
+    jobs: int = 0,
+) -> tuple[bool, str]:
+    """Check whether `git annex unused` objects are safely preserved in packed archives."""
+    if not (root / ".git" / "annex").exists():
+        raise AnnexPlError("not a git-annex repository (no .git/annex)")
+    try:
+        jobs = parse_jobs(jobs)
+    except ArchiveError as e:
+        raise AnnexPlError(str(e)) from e
+    budget = effective_jobs(jobs)
+
+    unused_items = _git_annex_unused(root)
+    if not unused_items:
+        if as_json:
+            return True, json.dumps(
+                {
+                    "ok": True,
+                    "allow_legacy_pack": allow_legacy_pack,
+                    "total": 0,
+                    "archives_scanned": 0,
+                    "unique_archived_members": 0,
+                    "archived_direct": 0,
+                    "archived_via_members": 0,
+                    "legacy_pack": 0,
+                    "missing": 0,
+                    "unreadable_archives": [],
+                    "safe_drop_numbers": [],
+                    "safe_drop_ranges": [],
+                    "legacy_pack_items": [],
+                    "missing_items": [],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        return True, "ok   no unused annex objects"
+
+    archives, unreadable_archives, wt_roots = _collect_archive_targets(root, targets)
+    def _scan_one_archive(
+        arc: Path,
+    ) -> tuple[list[tuple[str, int, str]] | None, str | None]:
+        fmt = _archive_fmt(arc.name)
+        if fmt is None:
+            return None, None
+        try:
+            return _iter_archive_member_sigs(arc, fmt), None
+        except (OSError, ArchiveError, tarfile.TarError, zipfile.BadZipFile) as e:
+            return None, str(e)
+
+    if len(archives) > 1 and budget > 1:
+        with ThreadPoolExecutor(max_workers=min(budget, len(archives))) as ex:
+            scan_results = list(ex.map(_scan_one_archive, archives))
+    else:
+        scan_results = [_scan_one_archive(arc) for arc in archives]
+
+    archived_sigs: set[tuple[int, str]] = set()
+    readable_archives = 0
+    for arc, (members, err) in zip(archives, scan_results):
+        if err is not None:
+            unreadable_archives.append((arc, err))
+            continue
+        if members is None:
+            continue
+        readable_archives += 1
+        for _name, sz, digest in members:
+            archived_sigs.add((sz, digest))
+
+    # Resolve (size, sha256) for every unused key
+    key_sigs: dict[str, tuple[int, str] | None] = {}
+    need_hash_keys: list[str] = []
+    for _num, key in unused_items:
+        if key in key_sigs:
+            continue
+        parsed = _parse_sha256_key(key)
+        if parsed is not None:
+            key_sigs[key] = parsed
+        else:
+            key_sigs[key] = None
+            need_hash_keys.append(key)
+
+    if need_hash_keys:
+        locs = _content_locations(root, need_hash_keys)
+        for key in need_hash_keys:
+            p = locs.get(key)
+            if p is not None and p.is_file():
+                try:
+                    key_sigs[key] = _hash_file(p)
+                except OSError:
+                    key_sigs[key] = None
+
+    # Pass 1: direct match against active archives
+    archived_direct: list[tuple[int, str, int]] = []
+    remaining: list[tuple[int, str, tuple[int, str] | None]] = []
+    for num, key in unused_items:
+        sig = key_sigs.get(key)
+        if sig is not None and sig in archived_sigs:
+            archived_direct.append((num, key, sig[0]))
+        else:
+            remaining.append((num, key, sig))
+
+    # Pass 2: for remaining keys that are themselves archives, inspect their members
+    archived_via_members: list[tuple[int, str, int, int]] = []
+    arc_candidates = [
+        (num, key, sig)
+        for num, key, sig in remaining
+        if sig is not None and _archive_fmt(key) is not None
+    ]
+    arc_locs = _content_locations(root, [key for _n, key, _s in arc_candidates])
+    arc_member_sigs: dict[int, list[tuple[int, str]]] = {}
+
+    def _inspect_candidate(
+        item: tuple[int, str, tuple[int, str] | None],
+    ) -> list[tuple[int, str]] | None:
+        _num, key, _sig = item
+        fmt = _archive_fmt(key)
+        p = arc_locs.get(key)
+        if fmt is None or p is None or not p.is_file():
+            return None
+        try:
+            members = _iter_archive_member_sigs(p, fmt)
+        except (OSError, ArchiveError, tarfile.TarError, zipfile.BadZipFile):
+            return None
+        if not members:
+            return None
+        return [(sz, digest) for _name, sz, digest in members]
+
+    if len(arc_candidates) > 1 and budget > 1:
+        with ThreadPoolExecutor(max_workers=min(budget, len(arc_candidates))) as ex:
+            cand_results = list(ex.map(_inspect_candidate, arc_candidates))
+    else:
+        cand_results = [_inspect_candidate(item) for item in arc_candidates]
+
+    for (num, key, sig), sigs in zip(arc_candidates, cand_results):
+        if sigs is None:
+            continue
+        if all(s in archived_sigs for s in sigs):
+            archived_via_members.append((num, key, sig[0], len(sigs)))
+        else:
+            arc_member_sigs[num] = sigs
+
+    covered_in_pass2 = {num for num, _k, _sz, _cnt in archived_via_members}
+    unresolved = [
+        (num, key, sig) for num, key, sig in remaining if num not in covered_in_pass2
+    ]
+
+    # Pass 3: lazy size-filtered scan of the working tree for any unresolved items (legacy-pack)
+    legacy_pack: list[tuple[int, str, int, str]] = []
+    missing: list[tuple[int, str, int | None, str]] = []
+    if unresolved:
+        needed_sizes: set[int] = set()
+        for num, _key, sig in unresolved:
+            if num in arc_member_sigs:
+                for msz, mhash in arc_member_sigs[num]:
+                    if (msz, mhash) not in archived_sigs:
+                        needed_sizes.add(msz)
+            elif sig is not None:
+                needed_sizes.add(sig[0])
+
+        wt_sigs: set[tuple[int, str]] = set()
+        if needed_sizes:
+            seen_wt_paths: set[Path] = set()
+            for wt_root in wt_roots:
+                for dirpath, dirnames, filenames in os.walk(wt_root):
+                    dirnames[:] = sorted(d for d in dirnames if d != ".git")
+                    dp = Path(dirpath)
+                    for name in sorted(filenames):
+                        if _is_packed(name):
+                            continue
+                        p = dp / name
+                        if p in seen_wt_paths:
+                            continue
+                        seen_wt_paths.add(p)
+                        try:
+                            st = p.stat()
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(st.st_mode) or st.st_size not in needed_sizes:
+                            continue
+                        try:
+                            wt_sigs.add(_hash_file(p))
+                        except OSError:
+                            continue
+
+        for num, key, sig in unresolved:
+            if num in arc_member_sigs:
+                sigs = arc_member_sigs[num]
+                n_arc = sum(1 for s in sigs if s in archived_sigs)
+                n_wt = sum(1 for s in sigs if s not in archived_sigs and s in wt_sigs)
+                n_miss = len(sigs) - n_arc - n_wt
+                if n_miss == 0:
+                    legacy_pack.append(
+                        (
+                            num,
+                            key,
+                            sig[0],
+                            f"archive members: {n_arc} in active archives, {n_wt} unpacked in working tree",
+                        )
+                    )
+                else:
+                    missing.append(
+                        (num, key, sig[0], f"archive missing {n_miss}/{len(sigs)} member(s)")
+                    )
+            else:
+                if sig is not None and sig in wt_sigs:
+                    legacy_pack.append((num, key, sig[0], "unpacked in working tree"))
+                elif sig is None:
+                    missing.append((num, key, None, "object content missing locally"))
+                else:
+                    missing.append((num, key, sig[0], "not in any active archive or working tree"))
+
+    total = len(unused_items)
+    safe_archive_nums = sorted(
+        [n for n, _k, _sz in archived_direct] + [n for n, _k, _sz, _cnt in archived_via_members]
+    )
+    safe_with_legacy_nums = sorted(safe_archive_nums + [n for n, _k, _sz, _d in legacy_pack])
+    droppable = safe_with_legacy_nums if allow_legacy_pack else safe_archive_nums
+    ok = (len(missing) == 0) and (allow_legacy_pack or len(legacy_pack) == 0)
+
+    if as_json:
+        payload = {
+            "ok": ok,
+            "allow_legacy_pack": allow_legacy_pack,
+            "total": total,
+            "archives_scanned": readable_archives,
+            "unique_archived_members": len(archived_sigs),
+            "archived_direct": len(archived_direct),
+            "archived_via_members": len(archived_via_members),
+            "legacy_pack": len(legacy_pack),
+            "missing": len(missing),
+            "unreadable_archives": [
+                {
+                    "path": str(p.relative_to(root) if p.is_relative_to(root) else p),
+                    "reason": reason,
+                }
+                for p, reason in unreadable_archives
+            ],
+            "safe_drop_numbers": droppable,
+            "safe_drop_ranges": _format_number_ranges(droppable),
+            "legacy_pack_items": [
+                {"number": n, "key": k, "bytes": sz, "detail": d}
+                for n, k, sz, d in legacy_pack
+            ],
+            "missing_items": [
+                {"number": n, "key": k, "bytes": sz, "detail": d}
+                for n, k, sz, d in missing
+            ],
+        }
+        return ok, json.dumps(payload, indent=2, ensure_ascii=False)
+
+    lines: list[str] = []
+    if ok:
+        if allow_legacy_pack and legacy_pack:
+            lines.append(
+                f"ok   all {total} unused object(s) verified "
+                "(active archives + legacy-pack)"
+            )
+        else:
+            lines.append(f"ok   all {total} unused object(s) are in active packed archives")
+    elif not missing and legacy_pack:
+        lines.append(
+            f"FAIL {len(legacy_pack)} of {total} unused object(s) are legacy-pack "
+            "(unpacked in working tree, not in active archives; pass --allow-legacy-pack to allow)"
+        )
+    else:
+        parts = [f"{len(missing)} missing"]
+        if legacy_pack:
+            parts.append(f"{len(legacy_pack)} legacy-pack")
+        lines.append(f"FAIL {', '.join(parts)} out of {total} unused object(s)")
+
+    lines.append(
+        f"  archives scanned: {readable_archives} ({len(archived_sigs)} unique member files)"
+    )
+    lines.append(f"  in active archives (direct): {len(archived_direct)}")
+    if archived_via_members:
+        lines.append(
+            f"  superseded archives (all members in active archives): {len(archived_via_members)}"
+        )
+    if legacy_pack:
+        lines.append(
+            f"  legacy-pack (unpacked in working tree, not in active archives): {len(legacy_pack)}"
+        )
+    if missing:
+        lines.append(f"  missing (not in archives or working tree): {len(missing)}")
+
+    limit = None if verbose else 20
+    if unreadable_archives:
+        lines.append(f"  unreadable active archives ({len(unreadable_archives)}):")
+        shown = unreadable_archives if limit is None else unreadable_archives[:limit]
+        for p, reason in shown:
+            rel = p.relative_to(root) if p.is_relative_to(root) else p
+            lines.append(f"    {rel}: {reason}")
+        if limit is not None and len(unreadable_archives) > limit:
+            lines.append(
+                f"    ... +{len(unreadable_archives) - limit} more (pass --verbose to list all)"
+            )
+
+    if legacy_pack and (verbose or not allow_legacy_pack):
+        shown = legacy_pack if limit is None else legacy_pack[:limit]
+        for num, key, sz, detail in shown:
+            lines.append(f"  legacy-pack #{num} ({human_size(sz)}) {key} [{detail}]")
+        if limit is not None and len(legacy_pack) > limit:
+            lines.append(f"  ... +{len(legacy_pack) - limit} more legacy-pack item(s) (--verbose)")
+
+    if missing:
+        shown = missing if limit is None else missing[:limit]
+        for num, key, sz, detail in shown:
+            sz_str = human_size(sz) if sz is not None else "?"
+            lines.append(f"  missing  #{num} ({sz_str}) {key} [{detail}]")
+        if limit is not None and len(missing) > limit:
+            lines.append(f"  ... +{len(missing) - limit} more missing item(s) (--verbose)")
+
+    if droppable:
+        if len(droppable) == total:
+            lines.append(
+                "safe to drop: git annex dropunused --force all  "
+                "(omit --force if copies exist on a remote)"
+            )
+        else:
+            ranges = _format_number_ranges(droppable)
+            if len(ranges) <= 100:
+                lines.append(
+                    f"safe subset ({len(droppable)}/{total}): "
+                    f"git annex dropunused --force {' '.join(ranges)}"
+                )
+            else:
+                lines.append(
+                    f"safe subset ({len(droppable)}/{total}): "
+                    f"git annex dropunused --force {' '.join(ranges[:40])} "
+                    f"... (+{len(ranges) - 40} ranges; pass --json for all)"
+                )
+
+    return ok, "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="annex-pl", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1078,6 +1636,15 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--delete", action="store_true", help="delete originals after verification")
     pp.add_argument("--keep", action="store_true", help="keep originals even if config says delete")
     pp.add_argument("--format", choices=FORMATS, help="archive format")
+    pp.add_argument(
+        "--compress-level",
+        help='compression level: "auto" (zstd=3, gzip=6, xz=6, zip=6) or integer level',
+    )
+    pp.add_argument(
+        "-j",
+        "--jobs",
+        help='parallelism budget: 0 or "auto" (CPU cores), or integer >= 1',
+    )
     pp.add_argument("--min-pack-files", type=int, help="pack a directory holding at least this many direct entries (-1 = disable; both min -1 = no threshold)")
     pp.add_argument("--min-pack-size", help="... or at least this many bytes (e.g. 1MiB; -1 = disable; both min -1 = no threshold)")
     pp.add_argument("--max-pack-files", type=int, help="stop an archive at this file count (-1 = unlimited)")
@@ -1092,6 +1659,38 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("--keep", action="store_true", help="keep archive files and index after unpacking")
     pu.add_argument("--overwrite", action="store_true", help="overwrite existing destination files that differ")
     pu.add_argument("--no-recursive", action="store_true", help="only unpack archives directly in the target dir")
+
+    pun = sub.add_parser(
+        "unused",
+        aliases=["check-unused"],
+        help="verify whether git-annex unused objects are already stored in packed archives",
+    )
+    pun.add_argument(
+        "targets",
+        nargs="*",
+        help="directories or packed-* archives to check against (default: all packed-* in repo)",
+    )
+    pun.add_argument(
+        "--allow-legacy-pack",
+        action="store_true",
+        help="also treat legacy-pack items (unused objects/archives whose remaining content is unpacked in the working tree) as covered",
+    )
+    pun.add_argument(
+        "-v", "--verbose",
+        action="store_true",
+        help="list all legacy-pack/missing items instead of truncating at 20",
+    )
+    pun.add_argument(
+        "--json",
+        action="store_true",
+        help="output machine-readable JSON summary",
+    )
+    pun.add_argument(
+        "-j",
+        "--jobs",
+        default=0,
+        help='parallelism budget: 0 or "auto" (CPU cores), or integer >= 1',
+    )
 
     pl = sub.add_parser("pipeline", help="pipeline commands").add_subparsers(
         dest="sub", required=True
@@ -1123,6 +1722,10 @@ def main(argv: list[str] | None = None) -> int:
                 cfg = load_pack_config(root)
                 if args.format:
                     cfg["format"] = args.format
+                if args.compress_level is not None:
+                    cfg["compress_level"] = args.compress_level
+                if args.jobs is not None:
+                    cfg["jobs"] = args.jobs
                 if args.min_pack_files is not None:
                     cfg["min_pack_files"] = args.min_pack_files
                 if args.min_pack_size is not None:
@@ -1153,11 +1756,22 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(msg)
                 return 0 if ok else 1
+            if args.cmd in ("unused", "check-unused"):
+                ok, msg = cmd_unused(
+                    root,
+                    args.targets,
+                    allow_legacy_pack=args.allow_legacy_pack,
+                    verbose=args.verbose,
+                    as_json=args.json,
+                    jobs=args.jobs,
+                )
+                print(msg)
+                return 0 if ok else 1
             if args.cmd == "pipeline":
                 msg = cmd_pipeline_add(root, args.name)
             else:
                 msg = cmd_procedure_add(root, args.pipeline, args.name)
-    except AnnexPlError as e:
+    except (AnnexPlError, ArchiveError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(msg)
