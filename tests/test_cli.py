@@ -399,12 +399,22 @@ def test_check_total_files(repo, capsys):
 
 def test_init_unignores_data_dirs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".gitignore").write_text("data\ndatabase\n")
+    (tmp_path / ".gitignore").write_text("data\ndatabase\nbatch\n*.bin\n")
     assert main(["init"]) == 0
     lines = (tmp_path / ".gitignore").read_text().splitlines()
-    # the negation must come after the ignore rule, last match wins
+    # negations must come after ignore rules, last match wins
     assert lines.index("data") < lines.index("!**/data/")
-    for rel in ("data", "pipelines/d/01-s/data"):
+    assert lines.index("batch") < lines.index("!**/data/**")
+    assert lines.index("database") < lines.index("!**/data/**")
+    assert lines.index("*.bin") < lines.index("!**/data/**")
+    for rel in (
+        "data",
+        "data/batch",
+        "data/database",
+        "pipelines/d/01-s/data",
+        "pipelines/d/01-s/data/batch",
+        "pipelines/d/01-s/data/database/sub",
+    ):
         d = tmp_path / rel
         d.mkdir(parents=True, exist_ok=True)
         f = d / "f.bin"
@@ -414,6 +424,60 @@ def test_init_unignores_data_dirs(tmp_path, monkeypatch):
         ).returncode == 1
         subprocess.run(["git", "annex", "add", str(f)], cwd=tmp_path, check=True)
         assert f.is_symlink()  # annex really took it, not silently skipped
+    # outside data/, batch/database/bin stay ignored
+    for rel in ("pipelines/d/01-s/node/batch/f.bin", "pipelines/d/01-s/node/database/f.bin"):
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+        assert subprocess.run(
+            ["git", "check-ignore", "-q", str(f)], cwd=tmp_path
+        ).returncode == 0
+    # idempotent on re-init
+    gi_before = (tmp_path / ".gitignore").read_text()
+    assert main(["init"]) == 0
+    assert (tmp_path / ".gitignore").read_text() == gi_before
+
+
+def test_pack_skips_broken_and_unreadable_abs_symlinks(repo, tmp_path_factory, capsys):
+    noperm = tmp_path_factory.mktemp("noperm")
+    secret_file = noperm / "secret.bin"
+    secret_file.write_bytes(b"secret")
+    secret_dir = noperm / "secretdir"
+    secret_dir.mkdir()
+    noperm.chmod(0o000)
+    try:
+        try:
+            secret_file.stat()
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("filesystem does not enforce chmod 0o000 (running as root?)")
+
+        data = _make_data(repo, n=2)
+        (data / "broken_abs.bin").symlink_to("/nonexistent/annex_pl_missing.bin")
+        (data / "noperm_abs.bin").symlink_to(secret_file)
+        (data / "noperm_dir").symlink_to(secret_dir)
+        (data / "packed-noperm.tar.zst").symlink_to(secret_file)
+        sub = data / "sub"
+        sub.mkdir()
+        (sub / "sub_noperm.bin").symlink_to(secret_file)
+
+        assert main(["pack", str(data), "--delete", "--min-pack-files", "1"]) == 0
+        out = capsys.readouterr().out
+        assert "broken symlink(s) skipped" in out
+        assert not list(data.glob("f*.bin"))
+        arcs = list(data.glob("packed-*.tar.zst"))
+        assert len([a for a in arcs if a.name != "packed-noperm.tar.zst"]) == 1
+        for p in (
+            data / "broken_abs.bin",
+            data / "noperm_abs.bin",
+            data / "noperm_dir",
+            data / "packed-noperm.tar.zst",
+            sub / "sub_noperm.bin",
+        ):
+            assert p.is_symlink()
+    finally:
+        noperm.chmod(0o755)
 
 
 def test_check_minus_one_means_unlimited(repo, capsys):

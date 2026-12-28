@@ -80,9 +80,10 @@ annex-pl pack --format tar.gz --compress-level 6 -j 4   # 指定格式、压缩�
 - 归档名默认是 `packed-NNN.tar.zst`（`format = "tar.zst"`），同目录已有同名就顺延成 `packed-NNN-2.tar.zst`。同时 100% 兼容旧的 `.tar.gz` / `.tar.xz` / `.tar` / `.zip` 归档，新旧格式可在同一目录共存。
 - 每个打包目录里生成一个 `packed-index.json`：`archives` 下按归档名记录成员文件与字节数，
   查“某个文件进了哪个包”就在它自己的目录里看；已不存在的归档会在下次写入时自动剔除。
-- `annex-pl init` 还会往 `.gitignore` 末尾补一行 `!**/data/`：`git annex add` 会**静默跳过**
-  被 ignore 的文件，仓库里常见的 `data` 全局忽略规则会让整个 data 目录进不了 annex；补的否定
-  规则排在后面，后匹配者优先，所以 data/ 重新对 git 可见。
+- `annex-pl init` 还会往 `.gitignore` 末尾补 `!**/data/` 和 `!**/data/**`：`git annex add` 会
+  **静默跳过**被 ignore 的文件，仓库里常见的 `data` / `batch` / `database` 等忽略规则会让
+  data 目录或其子目录进不了 annex；补的否定规则排在后面，后匹配者优先，所以 `data/` 及其下所有
+  内容重新对 git 可见。
 - `annex-pl init` 会把 `**/data/**/packed-index.json annex.largefiles=nothing` 写进
   `.gitattributes`（排在 `anything` 之后，后匹配者优先），所以索引走普通 git、可直接 grep，
   归档照旧进 annex。

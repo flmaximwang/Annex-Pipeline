@@ -59,6 +59,7 @@ GITATTRIBUTES_LINES = (
 GITIGNORE_LINES = (
     "# annex-pl: data/ folders are git-annex managed, so they must not be ignored",
     "!**/data/",
+    "!**/data/**",
 )
 CONFIG_NAME = "config.toml"
 INDEX_NAME = "packed-index.json"
@@ -491,6 +492,27 @@ def _write_index(d: Path, index: dict) -> tuple[int, int]:
     )
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def _dirs_deepest_first(root: Path):
     """Yield root and its subdirectories, deepest first (children before parents)."""
     dirs = [Path(dp) for dp, _dn, _fn in os.walk(root)]
@@ -515,13 +537,15 @@ def _scan_subtree(d: Path) -> tuple[list[tuple[int, str, Path]], int, int]:
             p = base / name
             link = p.is_symlink()
             try:
-                size = p.stat().st_size
+                st = p.stat()
             except OSError:
                 broken += 1
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
             if link:
                 links += 1
-            files.append((size, p.relative_to(d).as_posix(), p))
+            files.append((st.st_size, p.relative_to(d).as_posix(), p))
     return files, links, broken
 
 
@@ -535,7 +559,7 @@ def _indexed_files(pack_root: Path) -> dict[Path, int]:
         d = Path(dirpath)
         index = _load_index(d)
         for arc, entry in index["archives"].items():
-            if not (d / arc).is_file():
+            if not _safe_is_file(d / arc):
                 continue
             for member, size in entry.get("members", {}).items():
                 known[d / member] = size
@@ -628,13 +652,13 @@ def cmd_pack(
         for t in targets:
             p = Path(t)
             p = (p if p.is_absolute() else Path.cwd() / p).resolve()
-            if not p.is_dir():
+            if not _safe_is_dir(p):
                 raise AnnexPlError(f"not a directory: {t}")
             roots.append(p)
     else:
         roots = []
         for d in sorted((root / PIPELINES_DIR).rglob("data")):
-            if d.is_dir() and not any(d.is_relative_to(r) for r in roots):
+            if _safe_is_dir(d) and not any(d.is_relative_to(r) for r in roots):
                 roots.append(d)
 
     detail: list[str] = []
@@ -651,9 +675,9 @@ def cmd_pack(
             broken += d_broken
             found = [f for f in found if f[2] not in claimed]
             present = sorted(
-                p.name for p in d.iterdir() if p.is_file() and _is_packed(p.name)
+                p.name for p in d.iterdir() if _is_packed(p.name) and _safe_is_file(p)
             )
-            if not found and not present and not (d / INDEX_NAME).exists():
+            if not found and not present and not _safe_exists(d / INDEX_NAME):
                 continue
             rel = d.relative_to(root) if d.is_relative_to(root) else d
 
@@ -693,7 +717,7 @@ def cmd_pack(
                 for i, chunk in enumerate(_chunks(fresh, max_pack_size, max_pack_files), 1):
                     archive = d / (f"packed-{i:03d}" + suffix)
                     n = 2
-                    while archive.exists():
+                    while _safe_exists(archive) or archive.is_symlink():
                         archive = d / (f"packed-{i:03d}-{n}" + suffix)
                         n += 1
                     planned.append((archive, chunk))
